@@ -69,6 +69,27 @@ const NO_PROGRESS_WINDOW: Duration = Duration::from_secs(30);
 /// a genuine large download — many full ranges — always resets the window.
 const NO_PROGRESS_MIN_BYTES: u64 = 1024;
 
+/// Pauses before the retries of a transient transport failure, in order; their
+/// number is the retry budget for failures that made no progress in between.
+///
+/// A connection reset, a `5xx`/`429`/`408`, or a body that breaks mid-read used
+/// to fail the whole track — and with it the play or the download, which then
+/// started again from byte 0 on its next pass. The sink already knows how many
+/// bytes it holds, so the transfer is resumed from there instead. Timeouts are
+/// deliberately *not* retried: they have already cost [`CONNECT_TIMEOUT`] or
+/// [`READ_TIMEOUT`], and stacking retries on top would leave playback in
+/// `Loading` for minutes.
+#[cfg(not(test))]
+const TRANSIENT_RETRY_DELAYS: [Duration; 2] =
+    [Duration::from_millis(500), Duration::from_millis(1500)];
+#[cfg(test)]
+const TRANSIENT_RETRY_DELAYS: [Duration; 2] = [Duration::from_millis(5), Duration::from_millis(10)];
+
+/// Ceiling on transient retries across one whole transfer, however much
+/// progress each attempt makes. A link that keeps failing but keeps moving
+/// bytes is resumed many times; one that fails this often is not worth more.
+const MAX_TRANSIENT_RETRIES: u32 = 12;
+
 /// User agent sent with the audio requests. The resolved URL is already
 /// authorized, so this only needs to be a plausible non-empty client identity.
 const USER_AGENT: &str = "rift";
@@ -385,6 +406,18 @@ fn check_memory_cap(video_id: &str, current: u64, incoming: usize) -> Result<(),
     )))
 }
 
+/// Refuse an in-memory transfer whose *declared* total already exceeds
+/// [`MAX_MEMORY_BYTES`], before any byte is requested.
+fn check_declared_memory_size(video_id: &str, total: u64) -> Result<(), AttemptError> {
+    if total <= MAX_MEMORY_BYTES {
+        return Ok(());
+    }
+    Err(failed(format!(
+        "the audio stream for {video_id} is {total} bytes, over the {MAX_MEMORY_BYTES}-byte \
+         in-memory playback limit; it is too long to play"
+    )))
+}
+
 /// Write every byte of `bytes` to `file` and wait until the file has them.
 ///
 /// Hand-rolled because the crate enables only tokio's `fs`/`process`/`sync`/
@@ -417,8 +450,30 @@ enum AttemptError {
     /// expired, so one re-resolve is worth trying — with the bytes already on
     /// the sink kept and the transfer resumed from there.
     Expired,
+    /// A failure that a fresh request may not hit: the connection was refused,
+    /// reset or closed, the body broke mid-read, or the server answered
+    /// `408`/`429`/`5xx`. Retried (bounded, see [`TRANSIENT_RETRY_DELAYS`]) from
+    /// the bytes already on the sink.
+    Transient(anyhow::Error),
     /// Anything else; returned to the caller as the single cause of failure.
     Failed(anyhow::Error),
+}
+
+/// Whether a transport error from `reqwest` is worth a retry.
+///
+/// Not a timeout (it has already waited its full budget), not a builder error
+/// (the request itself is wrong) and not a refused redirect (the stream URL
+/// rules rejected the hop; a retry would be refused again).
+fn is_transient_transport_error(error: &reqwest::Error) -> bool {
+    !(error.is_timeout() || error.is_builder() || error.is_redirect())
+}
+
+/// Whether an HTTP status is the server (or something in front of it) having a
+/// moment, rather than a verdict on this request.
+fn is_transient_status(status: StatusCode) -> bool {
+    status == StatusCode::REQUEST_TIMEOUT
+        || status == StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
 }
 
 /// Build an [`AttemptError::Failed`] from a message.
@@ -532,6 +587,13 @@ async fn download_from(
                  bytes already downloaded"
             )));
         }
+        // A stream the resolver already says is larger than the in-memory
+        // limit can never play: refuse it now instead of downloading up to the
+        // limit (hundreds of megabytes, with the track stuck in `Loading`) and
+        // failing only as the last allowed byte arrives.
+        if sink.is_memory() {
+            check_declared_memory_size(video_id, t)?;
+        }
     }
     // The "this transfer started" milestone: before the first byte arrives the
     // UI would otherwise keep its indeterminate spinner even though the length
@@ -559,9 +621,15 @@ async fn download_from(
             .send()
             .await
             .map_err(|e| {
-                AttemptError::Failed(anyhow::Error::new(e).context(format!(
+                let transient = is_transient_transport_error(&e);
+                let error = anyhow::Error::new(e).context(format!(
                     "could not request bytes {offset}-{range_end} of {video_id}"
-                )))
+                ));
+                if transient {
+                    AttemptError::Transient(error)
+                } else {
+                    AttemptError::Failed(error)
+                }
             })?;
 
         let status = response.status();
@@ -588,9 +656,14 @@ async fn download_from(
             // stream is how the transfer learns it is already complete.
             StatusCode::RANGE_NOT_SATISFIABLE if offset > 0 => break,
             other => {
-                return Err(failed(format!(
+                let error = anyhow::anyhow!(
                     "the native audio request for {video_id} failed with HTTP {other}"
-                )))
+                );
+                return Err(if is_transient_status(other) {
+                    AttemptError::Transient(error)
+                } else {
+                    AttemptError::Failed(error)
+                });
             }
         };
         if !whole_body {
@@ -600,9 +673,17 @@ async fn download_from(
         let mut this_response: u64 = 0;
         loop {
             let next = response.chunk().await.map_err(|e| {
-                AttemptError::Failed(anyhow::Error::new(e).context(format!(
+                let transient = is_transient_transport_error(&e);
+                let error = anyhow::Error::new(e).context(format!(
                     "the native audio stream for {video_id} broke while reading"
-                )))
+                ));
+                // Every chunk already appended stays on the sink, so a retry
+                // resumes right after the last complete one.
+                if transient {
+                    AttemptError::Transient(error)
+                } else {
+                    AttemptError::Failed(error)
+                }
             })?;
             let Some(bytes) = next else { break };
             if bytes.is_empty() {
@@ -742,7 +823,14 @@ fn verify_complete(video_id: &str, received: u64, total: Option<u64>) -> anyhow:
 }
 
 /// Run one download, re-resolving (and resuming from the bytes already written)
-/// once if the signed URL is rejected as expired.
+/// once if the signed URL is rejected as expired, and retrying a transient
+/// transport failure from the same place.
+///
+/// Transient retries are bounded twice: at most [`TRANSIENT_RETRY_DELAYS`]`.len()`
+/// in a row without the transfer moving forward (the consecutive count starts
+/// over once an attempt has added [`NO_PROGRESS_MIN_BYTES`]), and at most
+/// [`MAX_TRANSIENT_RETRIES`] in total. When the budget is spent the *last*
+/// failure is returned as the cause.
 ///
 /// A refresh is only spliced onto the existing sink when it is provably the same
 /// media: the re-resolved stream must report the same itag, MIME type and (when
@@ -766,6 +854,9 @@ where
     Fut: std::future::Future<Output = anyhow::Result<ResolvedStream>> + Send,
 {
     let mut refreshed = false;
+    let mut stalled_retries: usize = 0;
+    let mut total_retries: u32 = 0;
+    let mut resumed_from = sink.len();
     // The total the successful attempt learned or was handed. The final check
     // must use *this*, not `resolved.content_length`: a `Content-Range` total
     // learned during the transfer is the authority once it exists.
@@ -816,6 +907,28 @@ where
             Err(AttemptError::Expired) => bail!(
                 "the native audio URL for {video_id} is still rejected after re-resolving once"
             ),
+            Err(AttemptError::Transient(error)) => {
+                if sink.len().saturating_sub(resumed_from) >= NO_PROGRESS_MIN_BYTES {
+                    // The failed attempt moved the transfer forward: this is a
+                    // flaky link, not a dead one.
+                    stalled_retries = 0;
+                }
+                resumed_from = sink.len();
+                let Some(delay) = TRANSIENT_RETRY_DELAYS.get(stalled_retries).copied() else {
+                    return Err(error);
+                };
+                if total_retries >= MAX_TRANSIENT_RETRIES {
+                    return Err(error);
+                }
+                stalled_retries += 1;
+                total_retries += 1;
+                warn!(
+                    "the native audio transfer for {video_id} failed at byte {resumed_from} \
+                     ({error:#}); retrying in {} ms",
+                    delay.as_millis()
+                );
+                tokio::time::sleep(delay).await;
+            }
             Err(AttemptError::Failed(error)) => return Err(error),
         }
     }
@@ -830,9 +943,10 @@ where
 #[cfg(test)]
 mod tests {
     use super::{
-        check_memory_cap, download_with_refresh, parse_content_range, progress_window,
-        validate_stream_url, verify_complete, write_all, AttemptError, ProgressWindow,
-        ResolvedStream, Sink, MAX_MEMORY_BYTES, NO_PROGRESS_MIN_BYTES, NO_PROGRESS_WINDOW,
+        check_declared_memory_size, check_memory_cap, download_with_refresh, parse_content_range,
+        progress_window, validate_stream_url, verify_complete, write_all, AttemptError,
+        ProgressWindow, ResolvedStream, Sink, MAX_MEMORY_BYTES, NO_PROGRESS_MIN_BYTES,
+        NO_PROGRESS_WINDOW, TRANSIENT_RETRY_DELAYS,
     };
     use crate::util::testing::TempDir;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -865,6 +979,20 @@ mod tests {
         },
         /// Reject every request with `403`.
         Forbidden,
+        /// Answer the first `failures` requests with `status`, then serve
+        /// ranges (a server having a moment).
+        StatusThenRanges {
+            body: Vec<u8>,
+            status: u16,
+            failures: usize,
+            served: AtomicUsize,
+        },
+        /// Answer every request with `status`.
+        AlwaysStatus(u16),
+        /// On the first request, promise the whole requested range but send
+        /// only half of it and close the connection; serve ranges normally
+        /// afterwards (a connection that drops mid-body).
+        TruncatedOnce { body: Vec<u8>, served: AtomicUsize },
     }
 
     /// A running loopback audio server plus the requests it received.
@@ -931,6 +1059,43 @@ mod tests {
 
             match &behaviour {
                 Behaviour::Forbidden => respond(&mut stream, 403, &[], None),
+                Behaviour::AlwaysStatus(status) => respond(&mut stream, *status, &[], None),
+                Behaviour::StatusThenRanges {
+                    body,
+                    status,
+                    failures,
+                    served,
+                } => {
+                    if served.fetch_add(1, Ordering::SeqCst) < *failures {
+                        respond(&mut stream, *status, &[], None);
+                    } else {
+                        serve_range(&mut stream, body, range.as_deref(), true);
+                    }
+                }
+                Behaviour::TruncatedOnce { body, served } => {
+                    if served.fetch_add(1, Ordering::SeqCst) == 0 {
+                        use std::io::Write;
+                        let total = body.len() as u64;
+                        let (start, end) = range
+                            .as_deref()
+                            .and_then(parse_range_header)
+                            .unwrap_or((0, total - 1));
+                        let end = end.min(total - 1);
+                        let slice = &body[start as usize..=end as usize];
+                        // The head promises the whole slice; only half arrives.
+                        let head = format!(
+                            "HTTP/1.1 206 Partial Content\r\nConnection: close\r\n\
+                             Content-Range: bytes {start}-{end}/{total}\r\n\
+                             Content-Length: {}\r\n\r\n",
+                            slice.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes());
+                        let _ = stream.write_all(&slice[..slice.len() / 2]);
+                        let _ = stream.flush();
+                    } else {
+                        serve_range(&mut stream, body, range.as_deref(), true);
+                    }
+                }
                 Behaviour::WholeBody(body) => respond(&mut stream, 200, body, None),
                 Behaviour::Ranges {
                     body,
@@ -1385,6 +1550,171 @@ mod tests {
         );
         assert_eq!(first.request_count(), 1);
         assert_eq!(second.request_count(), 1);
+    }
+
+    /// A stream the resolver already declares over the in-memory limit is
+    /// refused before a single request is made (the playback path used to
+    /// download up to the limit first). A file sink has no such limit.
+    #[tokio::test]
+    async fn an_over_limit_stream_is_refused_before_any_request_for_playback() {
+        let server = fake_audio(Behaviour::Ranges {
+            body: vec![0u8; 10],
+            content_range: true,
+        });
+        let base = server.base.clone();
+        let mut refresh = move || {
+            let url = base.clone();
+            async move { Ok(test_stream(url, Some(MAX_MEMORY_BYTES + 1))) }
+        };
+        let mut sink = Sink::memory();
+        let error = download_with_refresh(
+            &test_http(),
+            "vid",
+            test_stream(server.base.clone(), Some(MAX_MEMORY_BYTES + 1)),
+            &mut sink,
+            4,
+            &mut |_, _| {},
+            &mut refresh,
+        )
+        .await
+        .expect_err("an over-limit stream cannot be played from memory");
+        assert!(
+            format!("{error:#}").contains("too long to play"),
+            "unexpected error: {error:#}"
+        );
+        assert_eq!(server.request_count(), 0, "nothing was downloaded");
+        assert_eq!(sink.len(), 0);
+
+        assert!(check_declared_memory_size("vid", MAX_MEMORY_BYTES).is_ok());
+        assert!(check_declared_memory_size("vid", MAX_MEMORY_BYTES + 1).is_err());
+    }
+
+    /// A server that answers `503` twice and then behaves is retried, and the
+    /// transfer completes with every byte.
+    #[tokio::test]
+    async fn a_transient_status_is_retried_and_the_transfer_completes() {
+        let body: Vec<u8> = (0..40u8).collect();
+        let server = fake_audio(Behaviour::StatusThenRanges {
+            body: body.clone(),
+            status: 503,
+            failures: 2,
+            served: AtomicUsize::new(0),
+        });
+        let mut sink = Sink::memory();
+        download_with_refresh(
+            &test_http(),
+            "vid",
+            test_stream(server.base.clone(), Some(40)),
+            &mut sink,
+            16,
+            &mut |_, _| {},
+            &mut no_refresh(),
+        )
+        .await
+        .expect("two transient failures are within the retry budget");
+        let Sink::Memory(data) = sink else {
+            panic!("memory sink")
+        };
+        assert_eq!(data, body);
+        // 2 failed + 3 ranges of 16/16/8.
+        assert_eq!(server.request_count(), 5);
+    }
+
+    /// A persistently failing server is given exactly the retry budget and the
+    /// last failure is the error; nothing loops.
+    #[tokio::test]
+    async fn a_persistent_transient_failure_stops_after_the_retry_budget() {
+        let server = fake_audio(Behaviour::AlwaysStatus(502));
+        let mut sink = Sink::memory();
+        let error = download_with_refresh(
+            &test_http(),
+            "vid",
+            test_stream(server.base.clone(), Some(40)),
+            &mut sink,
+            16,
+            &mut |_, _| {},
+            &mut no_refresh(),
+        )
+        .await
+        .expect_err("a server that never recovers must fail");
+        assert!(
+            format!("{error:#}").contains("HTTP 502"),
+            "the cause is the server's answer: {error:#}"
+        );
+        assert_eq!(
+            server.request_count(),
+            1 + TRANSIENT_RETRY_DELAYS.len(),
+            "one attempt plus the bounded retries"
+        );
+    }
+
+    /// A status that is a verdict on the request (here `404`) is not retried.
+    #[tokio::test]
+    async fn a_permanent_status_is_not_retried() {
+        let server = fake_audio(Behaviour::AlwaysStatus(404));
+        let mut sink = Sink::memory();
+        let error = download_with_refresh(
+            &test_http(),
+            "vid",
+            test_stream(server.base.clone(), Some(40)),
+            &mut sink,
+            16,
+            &mut |_, _| {},
+            &mut no_refresh(),
+        )
+        .await
+        .expect_err("404 is final");
+        assert!(format!("{error:#}").contains("HTTP 404"), "{error:#}");
+        assert_eq!(server.request_count(), 1);
+    }
+
+    /// A connection that drops in the middle of a body is resumed from the
+    /// bytes that did arrive: the next request starts exactly there, and the
+    /// result is the complete, uncorrupted stream.
+    #[tokio::test]
+    async fn a_broken_body_is_resumed_from_the_bytes_already_received() {
+        let body: Vec<u8> = (0..200u8).collect();
+        let server = fake_audio(Behaviour::TruncatedOnce {
+            body: body.clone(),
+            served: AtomicUsize::new(0),
+        });
+        let dir = TempDir::new("native-stream-resume");
+        let dest = dir.join("resume.part");
+        let mut sink = Sink::file(&dest).await.expect("create the part file");
+        let mut seen = Vec::new();
+        download_with_refresh(
+            &test_http(),
+            "vid",
+            test_stream(server.base.clone(), Some(200)),
+            &mut sink,
+            200,
+            &mut |received, _| seen.push(received),
+            &mut no_refresh(),
+        )
+        .await
+        .expect("the broken first response is resumed");
+        sink.sync_all().await.expect("flush");
+        assert_eq!(std::fs::read(&dest).expect("read back"), body);
+        let ranges = server.ranges();
+        assert_eq!(
+            ranges.len(),
+            2,
+            "one broken request, one resume: {ranges:?}"
+        );
+        assert_eq!(ranges[0], "bytes=0-199");
+        let resumed_at: u64 = ranges[1]
+            .strip_prefix("bytes=")
+            .and_then(|rest| rest.split('-').next())
+            .and_then(|start| start.parse().ok())
+            .expect("a range start");
+        assert!(
+            resumed_at > 0 && resumed_at <= 100,
+            "the resume starts after the bytes that arrived, not at 0: {ranges:?}"
+        );
+        assert!(
+            seen.windows(2).all(|pair| pair[0] <= pair[1]),
+            "progress never goes backwards across the resume: {seen:?}"
+        );
     }
 
     /// A server whose declared total disagrees with the resolver is rejected

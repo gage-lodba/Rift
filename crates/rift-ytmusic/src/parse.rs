@@ -46,14 +46,22 @@ fn at<'a>(v: &'a Value, pointer: &str) -> Option<&'a Value> {
     v.pointer(pointer)
 }
 
-/// The page header of `renderer`, from whichever known location carries it.
+/// The page header, from whichever known location carries one of `renderers`.
 ///
 /// Album and playlist pages place their `musicResponsiveHeaderRenderer` at one
-/// of a few paths depending on the surface. The known paths are checked
+/// of a few paths depending on the surface, and an artist or channel page
+/// carries one of two renderers under `/header`. The known paths are checked
 /// explicitly, in this fixed priority order, so the choice is a decision rather
-/// than a key-ordering side effect. `find_all` remains the last resort for a
-/// shape not seen yet.
-fn header_of<'a>(resp: &'a Value, renderer: &str) -> Option<&'a Value> {
+/// than a key-ordering side effect.
+///
+/// The last resort — a header that has moved somewhere not seen yet — is taken
+/// only when it is unambiguous: exactly one node in the whole document carries
+/// one of `renderers`. With two or more there is nothing to choose them by
+/// (see [`find_all`]: "first" would mean first by key spelling), and a wrong
+/// header is worse than none, because `album_page` stamps the header's album
+/// name and cover onto every track it returns and the caller persists them.
+/// Every page recorded so far carries exactly one.
+fn header_of<'a>(resp: &'a Value, renderers: &[&str]) -> Option<&'a Value> {
     for pointer in [
         // Browse pages served to the desktop web client.
         "/header",
@@ -62,13 +70,23 @@ fn header_of<'a>(resp: &'a Value, renderer: &str) -> Option<&'a Value> {
         // A bare section list, as a continuation page or a mobile shape.
         "/contents/sectionListRenderer/contents/0",
     ] {
-        if let Some(node) = at(resp, pointer).and_then(|n| n.get(renderer)) {
-            return Some(node);
+        let Some(node) = at(resp, pointer) else {
+            continue;
+        };
+        if let Some(header) = renderers.iter().find_map(|renderer| node.get(renderer)) {
+            return Some(header);
         }
     }
-    let mut nodes = Vec::new();
-    find_all(resp, renderer, &mut nodes);
-    nodes.first().and_then(|n| n.get(renderer))
+    let mut candidates = Vec::new();
+    for renderer in renderers {
+        let mut nodes = Vec::new();
+        find_all(resp, renderer, &mut nodes);
+        candidates.extend(nodes.into_iter().filter_map(|node| node.get(renderer)));
+    }
+    match candidates.as_slice() {
+        [only] => Some(*only),
+        _ => None,
+    }
 }
 
 /// Concatenate the text of every run in a text node.
@@ -285,25 +303,53 @@ pub fn is_subtitle_noise(text: &str) -> bool {
 // Tracks
 // ---------------------------------------------------------------------------
 
+/// Where a browse page keeps the section list that holds its track shelf, in
+/// the fixed order the candidates are tried.
+const SECTION_LIST_PATHS: [&str; 4] = [
+    "/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents",
+    "/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents",
+    "/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents",
+    "/contents/sectionListRenderer/contents",
+];
+
+/// The rows one page carries, and the "load more" token that follows them.
+///
+/// The two are read from the *same* element lists on purpose. A page can offer
+/// more than one continuation — a long playlist's first page carries the
+/// shelf's own next-rows token *and* a section-list one that loads something
+/// else — and the only way to be sure a token continues these rows is that it
+/// sits in the array they came from.
+struct PageRows<'a> {
+    /// Row renderers, in document order.
+    items: Vec<&'a Value>,
+    /// The token of the `continuationItemRenderer` listed with those rows.
+    continuation: Option<&'a str>,
+}
+
 /// Every item of the page's main track shelf, or of all shelves as a fallback.
 ///
-/// `/header` and `/contents` are read in that order explicitly. The fallback
-/// keeps working if the shelf moves, and is the only path a shape we have not
-/// seen gets.
-fn shelf_items(resp: &Value) -> Vec<&Value> {
-    for pointer in [
-        "/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents",
-        "/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents",
-        "/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents",
-        "/contents/sectionListRenderer/contents",
-    ] {
-        let Some(sections) = at(resp, pointer).and_then(Value::as_array) else {
-            continue;
-        };
-        let items = items_in_shelves(sections);
-        if !items.is_empty() {
-            return items;
+/// The known locations are read explicitly, in a fixed order: a browse page's
+/// section list first ([`SECTION_LIST_PATHS`]), then the item list a
+/// continuation response appends. The fallback keeps working if the shelf
+/// moves, and is the only path a shape we have not seen gets.
+fn page_rows(resp: &Value) -> PageRows<'_> {
+    let section_lists = SECTION_LIST_PATHS.iter().map(|pointer| {
+        at(resp, pointer)
+            .and_then(Value::as_array)
+            .map(|sections| shelf_lists(sections))
+            .unwrap_or_default()
+    });
+    // A token found beside no rows is remembered, not returned on the spot: the
+    // rows keep coming from the first location that has any (exactly as before
+    // tokens were read here), and such a token is only offered if no location
+    // has rows at all.
+    let mut rowless_continuation = None;
+    for lists in section_lists.chain(std::iter::once_with(|| appended_lists(resp))) {
+        let found = rows_in(&lists);
+        if !found.items.is_empty() {
+            return found;
         }
+        rowless_continuation = rowless_continuation.or(found.continuation);
     }
     // Unknown shape: fall back to every row renderer in the document. Search
     // responses take this path (their `tabbedSearchResultsRenderer` shape is not
@@ -312,48 +358,104 @@ fn shelf_items(resp: &Value) -> Vec<&Value> {
     // direct path instead, since the walk is key-ordered (see [`find_all`]).
     let mut nodes = Vec::new();
     find_all(resp, "musicResponsiveListItemRenderer", &mut nodes);
-    nodes
-        .into_iter()
-        .filter_map(|n| n.get("musicResponsiveListItemRenderer"))
+    PageRows {
+        items: nodes
+            .into_iter()
+            .filter_map(|n| n.get("musicResponsiveListItemRenderer"))
+            .collect(),
+        continuation: rowless_continuation,
+    }
+}
+
+/// The row renderers of the page, without the continuation that follows them.
+fn shelf_items(resp: &Value) -> Vec<&Value> {
+    page_rows(resp).items
+}
+
+/// The element list of every track shelf in a set of sections, in document
+/// order.
+fn shelf_lists(sections: &[Value]) -> Vec<&[Value]> {
+    sections
+        .iter()
+        .filter_map(|section| {
+            section
+                .get("musicShelfRenderer")
+                .or_else(|| section.get("musicPlaylistShelfRenderer"))?
+                .get("contents")?
+                .as_array()
+                .map(Vec::as_slice)
+        })
         .collect()
 }
 
-/// The row renderers inside a set of sections, in document order.
-fn items_in_shelves(sections: &[Value]) -> Vec<&Value> {
-    let mut out = Vec::new();
-    for section in sections {
-        let Some(shelf) = section
-            .get("musicShelfRenderer")
-            .or_else(|| section.get("musicPlaylistShelfRenderer"))
-        else {
-            continue;
-        };
-        if let Some(items) = shelf.get("contents").and_then(Value::as_array) {
-            out.extend(
-                items
-                    .iter()
-                    .filter_map(|n| n.get("musicResponsiveListItemRenderer")),
-            );
-        }
+/// The element lists a continuation response appends to the shelf.
+///
+/// Recorded live on 2026-11-27: following a playlist shelf's continuation token
+/// answers `onResponseReceivedActions[0].appendContinuationItemsAction
+/// .continuationItems` — the next rows, plus a trailing
+/// `continuationItemRenderer` while more remain — and none of the `contents`
+/// structure a first page has.
+fn appended_lists(resp: &Value) -> Vec<&[Value]> {
+    at(resp, "/onResponseReceivedActions")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|action| {
+            action
+                .pointer("/appendContinuationItemsAction/continuationItems")?
+                .as_array()
+                .map(Vec::as_slice)
+        })
+        .collect()
+}
+
+/// The rows in a set of element lists, and the first continuation listed among
+/// them.
+fn rows_in<'a>(lists: &[&'a [Value]]) -> PageRows<'a> {
+    let elements = || lists.iter().flat_map(|list| list.iter());
+    PageRows {
+        items: elements()
+            .filter_map(|element| element.get("musicResponsiveListItemRenderer"))
+            .collect(),
+        continuation: elements().find_map(continuation_item_token),
     }
-    out
+}
+
+/// The token of a "load more" element, when `element` is one.
+///
+/// Recorded live on 2026-11-27 as the last element of a list holding 100 rows
+/// (both a playlist shelf's `contents` and a continuation response's
+/// `continuationItems`):
+/// `{"continuationItemRenderer": {"continuationEndpoint": {"continuationCommand":
+/// {"request": "CONTINUATION_REQUEST_TYPE_BROWSE", "token": "…"}}}}`. A list
+/// that ends the playlist simply has no such element.
+///
+/// An empty token is no token, for the reason [`section_list_continuation`]
+/// gives.
+fn continuation_item_token(element: &Value) -> Option<&str> {
+    element
+        .pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token")
+        .and_then(Value::as_str)
+        .filter(|token| !token.is_empty())
 }
 
 /// Extract audio tracks from a music search response.
 #[must_use]
 pub fn tracks(resp: &Value) -> Vec<Track> {
-    tracks_and_items(resp).0
+    tracks_and_items(resp, &shelf_items(resp)).0
 }
 
-/// The audio tracks a page carries, and how many item rows it carried in total.
+/// The audio tracks among a page's `items`, and how many item rows there were
+/// in total.
 ///
 /// The second half matters to [`playlist_page`]'s caller: an empty track list
 /// means either "this page had no items" or "every item on it was filtered
-/// out", and a paginating caller needs opposite responses to those. Split out so
-/// [`tracks`] and [`playlist_page`] walk the document the same way and cannot
-/// disagree about what the page contained.
-fn tracks_and_items(resp: &Value) -> (Vec<Track>, usize) {
-    let items = shelf_items(resp);
+/// out", and a paginating caller needs opposite responses to those. `items` is
+/// always what [`page_rows`] found for `resp`, so [`tracks`] and
+/// [`playlist_page`] walk the document the same way and cannot disagree about
+/// what the page contained.
+fn tracks_and_items(resp: &Value, items: &[&Value]) -> (Vec<Track>, usize) {
     let items_seen = items.len();
     let parsed: Vec<Track> = items.iter().filter_map(|n| track_from_mrlir(n)).collect();
     if parsed.is_empty() {
@@ -468,39 +570,59 @@ fn title_of(node: &Value) -> Option<String> {
 
 /// The byline to show for a row with no linked artist.
 ///
-/// The subtitle column mixes the row's type badge, the byline, and the duration
-/// into one run list — an unlinked search row is `["Song", " • ", "3:22"]`, and
-/// the old "join every run" fallback rendered that as the artist, i.e.
-/// `"Song • 3:22"`. Drop the leading badge and the separator/duration runs, and
-/// join whatever byline text is left.
+/// The subtitle column mixes the row's type badge, the byline, other facts
+/// (album, year) and the duration into one run list, separated by bullet runs —
+/// an unlinked search row is `["Song", " • ", "3:22"]`, and the old "join every
+/// run" fallback rendered that as the artist, i.e. `"Song • 3:22"`.
 ///
-/// Linked runs are kept verbatim: this only runs when no `UC…` run exists, but
-/// the row may still link a *different* byline entry (an album, say), and a
-/// linked run is real text by construction.
+/// The runs are split into bullet-separated segments, and the artist is the
+/// first segment that is not the leading badge, not a duration/punctuation-only
+/// segment, and not an album (a segment containing an `MPREb_…` link). Taking
+/// one segment is what keeps neighbouring facts out of the name: joining the
+/// survivors used to glue them on with no separator (`"Various Artists2022"`,
+/// `"Some ArtistSome Album"`), and that string is shown, persisted and matched
+/// against credits. Runs *inside* a segment are kept verbatim, so a
+/// multi-artist byline (`"A"`, `" & "`, `"B"`) stays `"A & B"`.
 #[must_use]
 pub fn unlinked_artist(node: &Value) -> String {
     let Some(runs) = subtitle_runs(node) else {
         return String::new();
     };
-    let mut out: Vec<&str> = Vec::new();
-    for (i, run) in runs.iter().enumerate() {
+    // (text, links an album) per bullet-separated segment.
+    let mut segments: Vec<(String, bool)> = vec![(String::new(), false)];
+    for run in runs {
         let Some(text) = run.get("text").and_then(Value::as_str) else {
             continue;
         };
-        if i == 0 && is_type_badge(text) {
+        if is_bullet_separator(text) {
+            segments.push((String::new(), false));
             continue;
         }
-        if run
+        let album_link = run
             .pointer("/navigationEndpoint/browseEndpoint/browseId")
             .and_then(Value::as_str)
-            .is_none()
-            && is_subtitle_noise(text)
-        {
-            continue;
+            .is_some_and(|id| id.starts_with("MPREb_"));
+        if let Some((segment, is_album)) = segments.last_mut() {
+            segment.push_str(text);
+            *is_album |= album_link;
         }
-        out.push(text);
     }
-    out.join("").trim().to_owned()
+    segments
+        .iter()
+        .enumerate()
+        .find(|(i, (text, is_album))| {
+            let badge = *i == 0 && is_type_badge(text);
+            !(*is_album || badge || is_subtitle_noise(text))
+        })
+        .map(|(_, (text, _))| text.trim().to_owned())
+        .unwrap_or_default()
+}
+
+/// Whether a run is the bullet that separates subtitle facts (`" • "`), as
+/// opposed to punctuation inside one fact (`" & "`, `", "`).
+fn is_bullet_separator(text: &str) -> bool {
+    let t = text.trim();
+    !t.is_empty() && t.chars().all(|c| matches!(c, '\u{2022}' | '\u{00b7}'))
 }
 
 fn track_from_mrlir(node: &Value) -> Option<Track> {
@@ -700,7 +822,7 @@ fn album_type(node: &Value) -> String {
 /// Parse a full album page (header + track list) from a `/browse` response.
 #[must_use]
 pub fn album_page(resp: &Value, browse_id: &str) -> Option<AlbumPage> {
-    let header = header_of(resp, "musicResponsiveHeaderRenderer")?;
+    let header = header_of(resp, &["musicResponsiveHeaderRenderer"])?;
     let name = header.pointer("/title").map(runs_all).unwrap_or_default();
     let artist = header
         .pointer("/straplineTextOne")
@@ -756,17 +878,43 @@ pub fn album_page(resp: &Value, browse_id: &str) -> Option<AlbumPage> {
 // Artist page
 // ---------------------------------------------------------------------------
 
+/// The header renderers an artist or channel page is served with.
+///
+/// An artist's page carries `musicImmersiveHeaderRenderer`. The page of a plain
+/// uploader — the `MUSIC_PAGE_TYPE_USER_CHANNEL` a user-uploaded row or a
+/// `/next` byline links to — carries `musicVisualHeaderRenderer` instead
+/// (recorded live on 2026-11-27 for two such channels; artists with as few as
+/// 22 subscribers still got the immersive one, so this is about the kind of
+/// channel, not its size). Requiring the first turned every link to the second
+/// into "could not parse artist page".
+///
+/// Both keep the name in `title` and the count on the subscribe button, which
+/// is all [`artist_page`] needs to be the same code for either.
+const ARTIST_HEADERS: [&str; 2] = ["musicImmersiveHeaderRenderer", "musicVisualHeaderRenderer"];
+
 /// Parse a full artist page (header + top songs + albums) from a `/browse`.
+///
+/// A channel page (see `ARTIST_HEADERS`) parses too, to whatever it carries: a
+/// name, an avatar and a subscriber count, and normally no songs or albums,
+/// because its shelves are videos, playlists and podcasts rather than catalog
+/// entries.
 #[must_use]
 pub fn artist_page(resp: &Value, browse_id: &str) -> Option<ArtistPage> {
-    let header = header_of(resp, "musicImmersiveHeaderRenderer")?;
+    let header = header_of(resp, &ARTIST_HEADERS)?;
 
     let name = header.pointer("/title").map(runs_all).unwrap_or_default();
-    let image = header
-        .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
-        .and_then(Value::as_array)
-        .map(|u| thumb(u))
-        .unwrap_or_default();
+    // The app draws this as a round avatar. A channel header has one of its
+    // own (`foregroundThumbnail`, served circle-cropped) next to a wide banner
+    // in `thumbnail`; an artist header has only `thumbnail`, which is the
+    // artist picture. So the avatar wins where there is one.
+    let image = [
+        "/foregroundThumbnail/musicThumbnailRenderer/thumbnail/thumbnails",
+        "/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails",
+    ]
+    .iter()
+    .find_map(|pointer| header.pointer(pointer).and_then(Value::as_array))
+    .map(|u| thumb(u))
+    .unwrap_or_default();
     // The description's first run is the main paragraph. Recorded responses fold
     // the Wikipedia attribution into that same run; only the first run is kept,
     // because later runs would be attribution links rather than description text
@@ -950,14 +1098,49 @@ pub struct PlaylistPage {
 /// Parse one playlist page.
 #[must_use]
 pub fn playlist_page(resp: &Value) -> PlaylistPage {
-    let name = header_of(resp, "musicResponsiveHeaderRenderer")
+    let name = header_of(resp, &["musicResponsiveHeaderRenderer"])
         .and_then(|h| h.pointer("/title"))
         .map(runs_all);
 
-    // The page's own continuation, read by path. The old
-    // `find_all(resp, "nextContinuationData").first()` took whichever node
-    // sorted first alphabetically, which is not the same as the page's.
-    let continuation = at(
+    let rows = page_rows(resp);
+    // The token listed with the rows is the one that continues them, so it
+    // wins. Until it was read, every playlist stopped at its first 100 rows: an
+    // auto-generated `OLAK5uy_…` list's first page offers no other token at
+    // all, and a long user playlist's first page also carries a section-list
+    // token (recorded 2026-11-27 for a 246-track list) that answers with no
+    // rows, which `Client::playlist` rightly takes for the end.
+    let continuation = rows
+        .continuation
+        .map(str::to_owned)
+        .or_else(|| section_list_continuation(resp));
+
+    let (tracks, items_seen) = tracks_and_items(resp, &rows.items);
+    PlaylistPage {
+        name,
+        tracks,
+        items_seen,
+        continuation,
+    }
+}
+
+/// The section list's own `nextContinuationData` token: the fallback for a
+/// page whose rows come with no continuation of their own.
+///
+/// This is *not* the next page of tracks on the layout recorded on 2026-11-27.
+/// User playlists carried it whether or not their shelf was complete (all six
+/// captured, from 1 to 246 tracks), the three auto-generated `OLAK5uy_…` lists
+/// did not carry it at all, and following it answered with no items every time
+/// it was tried (four playlists). It stays as the fallback because it costs
+/// one small request that ends the walk, and a page shape that does continue
+/// its tracks this way keeps working — but it must never be preferred to the
+/// token [`page_rows`] found, which is why it is only reached when there is
+/// none.
+///
+/// Read by path: the old `find_all(resp, "nextContinuationData").first()` took
+/// whichever node sorted first alphabetically, which is not the same as the
+/// page's.
+fn section_list_continuation(resp: &Value) -> Option<String> {
+    at(
         resp,
         "/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/continuations/0/nextContinuationData/continuation",
     )
@@ -992,15 +1175,7 @@ pub fn playlist_page(resp: &Value) -> PlaylistPage {
             .and_then(Value::as_str)
             .filter(|token| !token.is_empty())
             .map(str::to_owned)
-    });
-
-    let (tracks, items_seen) = tracks_and_items(resp);
-    PlaylistPage {
-        name,
-        tracks,
-        items_seen,
-        continuation,
-    }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1309,7 +1484,37 @@ mod tests {
                 ] } } }
             ]
         });
-        assert_eq!(unlinked_artist(&named), "Various Artists2022");
+        // Only the byline segment: the year that follows it is another fact,
+        // and used to be glued on with no separator ("Various Artists2022").
+        assert_eq!(unlinked_artist(&named), "Various Artists");
+
+        // A multi-artist byline keeps its inner punctuation; a linked album and
+        // the duration after it are not part of the name.
+        let multi = json!({
+            "flexColumns": [
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "T" }] } } },
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                    { "text": "Song" }, { "text": " • " },
+                    { "text": "Some Artist" }, { "text": " & " }, { "text": "Other" },
+                    { "text": " • " },
+                    { "text": "Some Album", "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_x" } } },
+                    { "text": " • " }, { "text": "3:22" }
+                ] } } }
+            ]
+        });
+        assert_eq!(unlinked_artist(&multi), "Some Artist & Other");
+
+        // An album listed first is skipped rather than mistaken for the artist.
+        let album_first = json!({
+            "flexColumns": [
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [{ "text": "T" }] } } },
+                { "musicResponsiveListItemFlexColumnRenderer": { "text": { "runs": [
+                    { "text": "Some Album", "navigationEndpoint": { "browseEndpoint": { "browseId": "MPREb_x" } } },
+                    { "text": " • " }, { "text": "Late Artist" }
+                ] } } }
+            ]
+        });
+        assert_eq!(unlinked_artist(&album_first), "Late Artist");
 
         let numeric = json!({
             "flexColumns": [
@@ -1658,6 +1863,322 @@ mod tests {
         assert_eq!(
             super::playlist_page(&real).continuation.as_deref(),
             Some("abc")
+        );
+    }
+
+    /// An album header with just the fields `album_page` reads.
+    fn album_header(name: &str) -> Value {
+        json!({ "musicResponsiveHeaderRenderer": {
+            "title": { "runs": [{ "text": name }] },
+            "straplineTextOne": { "runs": [{ "text": "Some Artist" }] },
+            "subtitle": { "runs": [{ "text": "Album" }, { "text": " • " }, { "text": "2013" }] }
+        } })
+    }
+
+    /// An album page in the layout a live one has (recorded 2026-11-27): the
+    /// header is the first section of the first tab, the tracks are a shelf
+    /// under `secondaryContents`, and there is no top-level `header` at all.
+    fn album_page_response(header: Value) -> Value {
+        json!({ "contents": { "twoColumnBrowseResultsRenderer": {
+            "secondaryContents": { "sectionListRenderer": { "contents": [
+                { "musicShelfRenderer": { "contents": [playlist_row("t1")] } }
+            ] } },
+            "tabs": [{ "tabRenderer": { "content": { "sectionListRenderer": {
+                "contents": [header]
+            } } } }]
+        } } })
+    }
+
+    /// The header of a live album page is read from where that page keeps it.
+    ///
+    /// The committed album fixture cannot show this: `prune_fixture` writes the
+    /// header it finds at `/header`, which is a place the parser also looks but
+    /// not where the response has it.
+    #[test]
+    fn an_album_header_is_read_from_the_first_tabs_section_list() {
+        let page = super::album_page(&album_page_response(album_header("Real Album")), "MPREb_x")
+            .expect("album page");
+        assert_eq!(page.name, "Real Album");
+        assert_eq!(page.artist, "Some Artist");
+        assert_eq!(page.year, Some(2013));
+        assert_eq!(ids(&page.tracks), ["t1"]);
+        assert_eq!(page.tracks[0].album.as_deref(), Some("Real Album"));
+    }
+
+    /// B13(b): a header that is not at a known path is taken only when there is
+    /// exactly one to take.
+    ///
+    /// The fallback used to be `find_all(..).first()`, and "first" there means
+    /// first by key spelling. With two candidates it returned whichever sorted
+    /// earlier — and `album_page` stamps that header's name onto every track it
+    /// returns, which the caller persists. Nothing to choose by means no
+    /// answer: the page fails to parse, visibly, instead of being mislabelled.
+    #[test]
+    fn a_header_at_an_unknown_path_is_only_taken_when_it_is_the_only_one() {
+        let tracks = json!({ "sectionListRenderer": { "contents": [
+            { "musicShelfRenderer": { "contents": [playlist_row("t1")] } }
+        ] } });
+
+        // One header, somewhere new: still found, so a moved header does not
+        // break the page.
+        let moved = json!({
+            "contents": tracks,
+            "somewhereNew": { "wrapper": album_header("Moved Album") }
+        });
+        let page = super::album_page(&moved, "MPREb_x").expect("a single moved header is found");
+        assert_eq!(page.name, "Moved Album");
+        assert_eq!(
+            super::playlist_page(&moved).name.as_deref(),
+            Some("Moved Album")
+        );
+
+        // Two headers, neither at a known path. "aaa…" sorts before every other
+        // key, so the old fallback returned the decoy.
+        let ambiguous = json!({
+            "aaa_first_alphabetically": album_header("Decoy Album"),
+            "contents": tracks,
+            "somewhereNew": { "wrapper": album_header("Real Album") }
+        });
+        assert!(
+            super::album_page(&ambiguous, "MPREb_x").is_none(),
+            "two candidate headers and no known path: refuse rather than guess"
+        );
+        assert_eq!(super::playlist_page(&ambiguous).name, None);
+
+        // A header at a known path is the page's own, whatever else is around.
+        let mut known = album_page_response(album_header("Real Album"));
+        known["aaa_first_alphabetically"] = album_header("Decoy Album");
+        let page = super::album_page(&known, "MPREb_x").expect("album page");
+        assert_eq!(page.name, "Real Album");
+    }
+
+    /// A channel header, with the fields recorded live on 2026-11-27: a wide
+    /// banner in `thumbnail`, the round avatar in `foregroundThumbnail`, and
+    /// the count on the subscribe button. No description.
+    fn channel_header() -> Value {
+        json!({ "musicVisualHeaderRenderer": {
+            "title": { "runs": [{ "text": "Some Channel" }] },
+            "thumbnail": { "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [
+                { "url": "https://example.invalid/banner-540", "width": 540, "height": 225 },
+                { "url": "https://example.invalid/banner-1440", "width": 1440, "height": 600 }
+            ] } } },
+            "foregroundThumbnail": { "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [
+                { "url": "https://example.invalid/avatar-226", "width": 226, "height": 226 },
+                { "url": "https://example.invalid/avatar-544", "width": 544, "height": 544 }
+            ] } } },
+            "subscriptionButton": { "subscribeButtonRenderer": {
+                "subscriberCountText": { "runs": [{ "text": "21.7K" }] }
+            } }
+        } })
+    }
+
+    /// B6's regression guard: a channel page is served with a different header
+    /// than an artist page, and requiring the artists' one turned every link to
+    /// a plain uploader into "could not parse artist page".
+    #[test]
+    fn a_channel_page_parses_from_its_visual_header() {
+        let resp = json!({
+            "header": channel_header(),
+            "contents": { "singleColumnBrowseResultsRenderer": { "tabs": [{ "tabRenderer": {
+                "content": { "sectionListRenderer": { "contents": [
+                    // A channel's shelves are cards of videos and playlists.
+                    { "musicCarouselShelfRenderer": {
+                        "header": { "musicCarouselShelfBasicHeaderRenderer": {
+                            "title": { "runs": [{ "text": "Playlists" }] } } },
+                        "contents": [{ "musicTwoRowItemRenderer": {
+                            "title": { "runs": [{ "text": "A Playlist" }] },
+                            "navigationEndpoint": { "browseEndpoint": { "browseId": "VLPLsomething" } }
+                        } }]
+                    } }
+                ] } }
+            } }] } }
+        });
+
+        let page = super::artist_page(&resp, "UCchannel").expect("a channel page must parse");
+        assert_eq!(page.id, "UCchannel");
+        assert_eq!(page.name, "Some Channel");
+        assert_eq!(page.subscribers, Some(21_700));
+        assert_eq!(
+            page.image, "https://example.invalid/avatar-544",
+            "the round avatar, not the banner the same header also carries"
+        );
+        assert_eq!(page.description, None);
+        assert!(page.tracks.is_empty());
+        assert!(page.albums.is_empty(), "a playlist card is not an album");
+
+        // An artist header has only `thumbnail`, which stays the image.
+        let artist = json!({ "header": { "musicImmersiveHeaderRenderer": {
+            "title": { "runs": [{ "text": "Some Artist" }] },
+            "thumbnail": { "musicThumbnailRenderer": { "thumbnail": { "thumbnails": [
+                { "url": "https://example.invalid/artist-540", "width": 540, "height": 225 }
+            ] } } }
+        } } });
+        let page = super::artist_page(&artist, "UCartist").expect("artist page");
+        assert_eq!(page.name, "Some Artist");
+        assert_eq!(page.image, "https://example.invalid/artist-540");
+    }
+
+    /// A `continuationItemRenderer` element, as recorded live (2026-11-27) at the
+    /// end of a list holding 100 rows.
+    fn continuation_element(token: &str) -> Value {
+        json!({ "continuationItemRenderer": {
+            "continuationEndpoint": {
+                "clickTrackingParams": "x",
+                "continuationCommand": {
+                    "request": "CONTINUATION_REQUEST_TYPE_BROWSE",
+                    "token": token
+                }
+            },
+            "trigger": "CONTINUATION_TRIGGER_ON_ITEM_PRESCAN_VISIBLE"
+        } })
+    }
+
+    /// A playlist row that parses into a track.
+    fn playlist_row(video_id: &str) -> Value {
+        search_row(video_id, "A Title", "Song", "MUSIC_VIDEO_TYPE_ATV")
+    }
+
+    /// A playlist's first page in the recorded layout: the header under `tabs`,
+    /// the shelf (rows, then possibly a continuation element) under
+    /// `secondaryContents`, and optionally the section list's own token.
+    fn playlist_first_page(elements: Vec<Value>, section_list_token: Option<&str>) -> Value {
+        let mut section_list = json!({
+            "contents": [{ "musicPlaylistShelfRenderer": { "contents": elements } }]
+        });
+        if let Some(token) = section_list_token {
+            section_list["continuations"] =
+                json!([{ "nextContinuationData": { "continuation": token } }]);
+        }
+        json!({ "contents": { "twoColumnBrowseResultsRenderer": {
+            "secondaryContents": { "sectionListRenderer": section_list },
+            "tabs": [{ "tabRenderer": { "content": { "sectionListRenderer": { "contents": [
+                { "musicResponsiveHeaderRenderer": { "title": { "runs": [{ "text": "Long" }] } } }
+            ] } } } }]
+        } } })
+    }
+
+    /// The response to a shelf continuation token, in the recorded layout.
+    fn playlist_continuation_response(elements: Vec<Value>) -> Value {
+        json!({ "onResponseReceivedActions": [{
+            "appendContinuationItemsAction": { "continuationItems": elements, "targetId": "PLx" },
+            "clickTrackingParams": "x"
+        }] })
+    }
+
+    fn ids(tracks: &[rift_types::Track]) -> Vec<&str> {
+        tracks.iter().map(|t| t.id.as_str()).collect()
+    }
+
+    /// B5's regression guard: the token that continues a playlist's rows is the
+    /// one listed *with* them.
+    ///
+    /// A long user playlist's first page carries two continuations, and only
+    /// the shelf's own loads more tracks; the section list's answers with no
+    /// rows, which ends the walk. The parser read only the section list's, so
+    /// every playlist was silently cut at its first 100 rows. Preferring the
+    /// section list's token again — or not reading the shelf's — fails here.
+    #[test]
+    fn the_token_listed_with_the_rows_wins_over_the_section_lists() {
+        let both = playlist_first_page(
+            vec![
+                playlist_row("a"),
+                playlist_row("b"),
+                continuation_element("shelf-token"),
+            ],
+            Some("section-list-token"),
+        );
+        let page = super::playlist_page(&both);
+        assert_eq!(page.name.as_deref(), Some("Long"));
+        assert_eq!(ids(&page.tracks), ["a", "b"]);
+        assert_eq!(page.items_seen, 2, "the continuation element is not a row");
+        assert_eq!(page.continuation.as_deref(), Some("shelf-token"));
+
+        // The auto-generated lists carry the shelf's token and nothing else.
+        let only_shelf = playlist_first_page(
+            vec![playlist_row("a"), continuation_element("shelf-token")],
+            None,
+        );
+        assert_eq!(
+            super::playlist_page(&only_shelf).continuation.as_deref(),
+            Some("shelf-token")
+        );
+
+        // A shelf that ends the playlist lists no such element. The section
+        // list's token is then the fallback it always was.
+        let complete = playlist_first_page(vec![playlist_row("a")], Some("section-list-token"));
+        assert_eq!(
+            super::playlist_page(&complete).continuation.as_deref(),
+            Some("section-list-token")
+        );
+
+        // An empty token is no token, here as on the fallback path.
+        let empty = playlist_first_page(vec![playlist_row("a"), continuation_element("")], None);
+        assert!(super::playlist_page(&empty).continuation.is_none());
+
+        let end = playlist_first_page(vec![playlist_row("a")], None);
+        assert!(super::playlist_page(&end).continuation.is_none());
+    }
+
+    /// The response to a shelf token has no `contents`: the rows, and the token
+    /// for the page after them, arrive as one appended list.
+    #[test]
+    fn a_continuation_response_is_read_from_the_items_it_appends() {
+        let middle = playlist_continuation_response(vec![
+            playlist_row("c"),
+            playlist_row("d"),
+            continuation_element("page-3"),
+        ]);
+        let page = super::playlist_page(&middle);
+        assert_eq!(page.name, None, "a continuation page has no header");
+        assert_eq!(ids(&page.tracks), ["c", "d"]);
+        assert_eq!(page.items_seen, 2);
+        assert_eq!(page.continuation.as_deref(), Some("page-3"));
+
+        // The last page is rows and nothing else.
+        let last = playlist_continuation_response(vec![playlist_row("e")]);
+        let page = super::playlist_page(&last);
+        assert_eq!(ids(&page.tracks), ["e"]);
+        assert!(page.continuation.is_none());
+
+        // A token with no rows beside it is still an itemless page — the dead
+        // end `Client::playlist` stops on — however fresh the token is.
+        let itemless = playlist_continuation_response(vec![continuation_element("page-9")]);
+        let page = super::playlist_page(&itemless);
+        assert_eq!(page.items_seen, 0);
+        assert!(page.tracks.is_empty());
+    }
+
+    /// Only an element in the list the rows came from continues those rows.
+    ///
+    /// `continuationItemRenderer` is a generic "load more" element: carousels
+    /// and other sections use it too. Collecting it with a recursive search
+    /// would pick whichever sorts first by key (see `find_all`), so decoys sit
+    /// where such a walk would meet them before the shelf.
+    #[test]
+    fn a_continuation_element_outside_the_row_list_is_not_the_playlists() {
+        let mut page = playlist_first_page(vec![playlist_row("a")], None);
+        // Sorts before "contents" at the top level.
+        page["aaa_first_alphabetically"] = json!({
+            "contents": [continuation_element("top-level-decoy")]
+        });
+        // A sibling section that is not a track shelf.
+        page["contents"]["twoColumnBrowseResultsRenderer"]["secondaryContents"]
+            ["sectionListRenderer"]["contents"]
+            .as_array_mut()
+            .expect("sections")
+            .insert(
+                0,
+                json!({ "musicCarouselShelfRenderer": {
+                    "contents": [continuation_element("carousel-decoy")]
+                } }),
+            );
+
+        let parsed = super::playlist_page(&page);
+        assert_eq!(ids(&parsed.tracks), ["a"]);
+        assert!(
+            parsed.continuation.is_none(),
+            "a complete shelf has no continuation, whatever else the page can load: {:?}",
+            parsed.continuation
         );
     }
 

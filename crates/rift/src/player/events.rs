@@ -95,8 +95,23 @@ fn apply_duration_correction(
 /// when the tick is stale or the player is not `Playing`. A stale tick must not
 /// move the new track's bar or arm its crossfade. Non-finite positions are
 /// rejected by the caller before this runs.
-fn apply_position_tick(core: &mut PlayerCore, play_id: u64, position: f64) -> Option<(f64, bool)> {
+///
+/// Stale has two meanings: the tick belongs to another play (`play_id`), or it
+/// was measured before the audio thread applied the latest seek (`seek_epoch`
+/// behind the core's). The second one matters because `seek` moves
+/// `core.position` at once: a tick already in the channel would otherwise put
+/// the old position back — the bar flicking back for a frame — and, read by the
+/// crossfade rule, could arm a crossfade for a window the seek just left.
+fn apply_position_tick(
+    core: &mut PlayerCore,
+    play_id: u64,
+    seek_epoch: u64,
+    position: f64,
+) -> Option<(f64, bool)> {
     if !audio_event_applies(core, play_id, AudioEventKind::Position) {
+        return None;
+    }
+    if seek_epoch != core.seek_epoch {
         return None;
     }
     core.position = position;
@@ -148,7 +163,7 @@ pub(crate) async fn event_loop(backend: Arc<BackendInner>, mut rx: UnboundedRece
                     backend.discord.set_duration(duration, position);
                 }
             }
-            AudioEvent::Position(position, play_id) => {
+            AudioEvent::Position(position, play_id, seek_epoch) => {
                 if !position.is_finite() {
                     debug!("ignoring non-finite position from the audio thread: {position}");
                     continue;
@@ -157,11 +172,12 @@ pub(crate) async fn event_loop(backend: Arc<BackendInner>, mut rx: UnboundedRece
                     let mut core = backend.player.core.lock_safe();
                     // Stale ticks from the outgoing track must neither overwrite
                     // the new track's position nor arm its crossfade.
-                    let applied = apply_position_tick(&mut core, play_id, position);
+                    let applied = apply_position_tick(&mut core, play_id, seek_epoch, position);
                     if applied.is_none() {
                         debug!(
-                            "dropping a position event from play {play_id}: the current play is {} ({:?})",
-                            core.generation, core.state
+                            "dropping a position event from play {play_id} (seek epoch \
+                             {seek_epoch}): the current play is {} at epoch {} ({:?})",
+                            core.generation, core.seek_epoch, core.state
                         );
                     }
                     applied
@@ -188,8 +204,7 @@ pub(crate) async fn event_loop(backend: Arc<BackendInner>, mut rx: UnboundedRece
                 backend.emit(BackendEvent::Error(msg));
                 let skip = {
                     let mut core = backend.player.core.lock_safe();
-                    core.failures += 1;
-                    core.failures < core.queue.len().max(1) as u32
+                    super::playback::should_skip_after_failure(&mut core)
                 };
                 if skip {
                     debug!("auto-skipping undecodable track");
@@ -340,7 +355,7 @@ mod tests {
         };
 
         // Stale idle (the audio thread is already at the outgoing track's end).
-        assert_eq!(apply_position_tick(&mut core, 6, 195.0), None);
+        assert_eq!(apply_position_tick(&mut core, 6, 0, 195.0), None);
         assert_eq!(core.position, 100.0, "the new track's bar is untouched");
         assert_eq!(
             core.crossfade_armed_for, None,
@@ -349,7 +364,7 @@ mod tests {
 
         // The current track's tick inside the window moves the bar and arms.
         assert_eq!(
-            apply_position_tick(&mut core, 7, 195.0),
+            apply_position_tick(&mut core, 7, 0, 195.0),
             Some((200.0, true))
         );
         assert_eq!(core.position, 195.0);
@@ -357,7 +372,43 @@ mod tests {
 
         // Current identity but paused/loading is still not a bar update.
         core.state = PlaybackState::Paused;
-        assert_eq!(apply_position_tick(&mut core, 7, 120.0), None);
+        assert_eq!(apply_position_tick(&mut core, 7, 0, 120.0), None);
         assert_eq!(core.position, 195.0);
+    }
+
+    /// A position measured before the audio thread applied the latest seek must
+    /// not undo that seek: the bar stays where the seek put it, and a crossfade
+    /// is not armed from the pre-seek position.
+    #[test]
+    fn a_position_from_before_a_seek_is_dropped() {
+        let mut core = PlayerCore {
+            queue: Vec::new(),
+            generation: 7,
+            state: PlaybackState::Playing,
+            position: 195.0,
+            duration: 200.0,
+            crossfade: 10.0,
+            ..PlayerCore::default()
+        };
+        // The user seeks back to 20 s: the command layer moves the bar and
+        // bumps the epoch before the audio thread has done anything.
+        core.position = 20.0;
+        core.seek_epoch = 1;
+
+        // A tick the thread sent just before it saw the seek (old epoch, old
+        // position inside the crossfade window).
+        assert_eq!(apply_position_tick(&mut core, 7, 0, 195.2), None);
+        assert_eq!(core.position, 20.0, "the seek is not undone");
+        assert_eq!(
+            core.crossfade_armed_for, None,
+            "no crossfade from a stale position"
+        );
+
+        // The first tick after the thread applied the seek is accepted.
+        assert_eq!(
+            apply_position_tick(&mut core, 7, 1, 20.3),
+            Some((200.0, false))
+        );
+        assert_eq!(core.position, 20.3);
     }
 }

@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
-use crate::util::{DurableWriter, LoadStatus};
+use crate::util::{DurableWriter, LoadStatus, UnknownFields};
 
 const RECENT_CAP: usize = 30;
 
@@ -199,7 +199,7 @@ fn playlist_from_row(row: &Value, dropped: &mut DroppedRows) -> Result<Playlist,
 /// it. `Ok((library, true))` means the document was usable but at least one row
 /// was dropped; every readable row is in `library`, and the caller must save it
 /// back after its pre-repair snapshot.
-fn parse_library_document(bytes: &[u8]) -> Result<(Library, bool), String> {
+fn parse_library_document(bytes: &[u8]) -> Result<(LoadedLibrary, bool), String> {
     let document: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     let Some(root) = document.as_object() else {
         return Err("the root document is not a JSON object".into());
@@ -236,6 +236,19 @@ fn parse_library_document(bytes: &[u8]) -> Result<(Library, bool), String> {
         }
     }
 
+    // Whatever else the root holds was written by a version that knows more
+    // than this one; it is carried along and written back (see
+    // `util::UnknownFields`).
+    let unknown: UnknownFields = root
+        .iter()
+        .filter(|(key, _)| !LIBRARY_FIELDS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let loaded = LoadedLibrary {
+        data: library,
+        unknown,
+    };
+
     if dropped.any() {
         warn!(
             "library.json: could not understand {} row(s) and dropped them; kept every readable \
@@ -243,10 +256,21 @@ fn parse_library_document(bytes: &[u8]) -> Result<(Library, bool), String> {
             dropped.total(),
             dropped.summary()
         );
-        Ok((library, true))
+        Ok((loaded, true))
     } else {
-        Ok((library, false))
+        Ok((loaded, false))
     }
+}
+
+/// The top-level fields of `library.json` this version reads.
+const LIBRARY_FIELDS: [&str; 3] = ["liked", "recently_played", "playlists"];
+
+/// What [`parse_library_document`] read: the library, and the top-level fields
+/// it did not recognise.
+#[derive(Default)]
+struct LoadedLibrary {
+    data: Library,
+    unknown: UnknownFields,
 }
 
 /// Fold rows that are the same song ([`Track::same_song`]) into their first
@@ -335,6 +359,49 @@ fn collapse_duplicates(data: &mut Library) -> usize {
     folded
 }
 
+/// A fresh playlist id.
+fn new_playlist_id() -> String {
+    format!("pl-{:016x}", rand::random::<u64>())
+}
+
+/// Give every playlist a usable id of its own. Returns how many were re-keyed.
+///
+/// Everything addresses a playlist by its id, so two playlists sharing one (a
+/// hand-merged or hand-edited `library.json`) are not two playlists to the app:
+/// rename, add and open reach only the first, and delete removes *both*. A
+/// blank id behaves the same way as soon as a second one exists. The first
+/// playlist with an id keeps it — that is the one every stored reference
+/// already resolves to — and each later duplicate, and every blank id, gets a
+/// new one from `mint`. No row or track is dropped.
+fn rekey_unusable_playlist_ids(
+    playlists: &mut [Playlist],
+    mut mint: impl FnMut() -> String,
+) -> usize {
+    use std::collections::HashSet;
+
+    // Every id already in the file is off limits for a minted one, including
+    // ids of playlists further down the list.
+    let mut taken: HashSet<String> = playlists
+        .iter()
+        .map(|playlist| playlist.id.clone())
+        .collect();
+    let mut seen: HashSet<String> = HashSet::with_capacity(playlists.len());
+    let mut rekeyed = 0;
+    for playlist in playlists.iter_mut() {
+        if playlist.id.trim().is_empty() || seen.contains(&playlist.id) {
+            let mut id = mint();
+            while id.trim().is_empty() || taken.contains(&id) {
+                id = mint();
+            }
+            taken.insert(id.clone());
+            playlist.id = id;
+            rekeyed += 1;
+        }
+        seen.insert(playlist.id.clone());
+    }
+    rekeyed
+}
+
 /// Whether a stored row still has the user-visible metadata gap: no duration,
 /// or neither a byline nor structured artist credits.
 fn is_incomplete(track: &Track) -> bool {
@@ -375,6 +442,9 @@ fn needs_metadata(stored: &Track) -> bool {
 pub struct LibraryStore {
     path: PathBuf,
     pub data: Library,
+    /// Top-level fields of `library.json` this version does not know (written
+    /// by a newer one); every save writes them back.
+    unknown: UnknownFields,
     /// Preview mode: the library lives in memory only. The real library.json is
     /// neither read nor written, so interacting with placeholder rows can't
     /// persist junk or reorder the user's real playlists.
@@ -416,21 +486,31 @@ impl LibraryStore {
             return Self {
                 path,
                 data: Library::default(),
+                unknown: UnknownFields::new(),
                 ephemeral: true,
                 read_only: false,
                 load_warning: None,
                 writer: Arc::clone(writer),
             };
         }
-        let (mut data, status) = crate::util::load_json_with_parser(&path, parse_library_document);
+        let (loaded, status) = crate::util::load_json_with_parser(&path, parse_library_document);
+        let LoadedLibrary { mut data, unknown } = loaded;
+        if !unknown.is_empty() {
+            info!(
+                "library.json carries {} field(s) from a newer version; they are kept as they are",
+                unknown.len()
+            );
+        }
         let read_only = !status.may_overwrite();
         let load_warning = status.warning(&path);
         info!("library loaded from {}", path.display());
         let collapsed = collapse_duplicates(&mut data);
+        let rekeyed = rekey_unusable_playlist_ids(&mut data.playlists, new_playlist_id);
         let repaired_rows = matches!(status, LoadStatus::Repaired);
         let store = Self {
             path,
             data,
+            unknown,
             ephemeral: false,
             read_only,
             load_warning,
@@ -450,6 +530,13 @@ impl LibraryStore {
             // after its own temp file is durable (see `atomic_write`).
             store.back_up_before_repair();
             store.save();
+        } else if rekeyed > 0 {
+            // Nothing was removed, so no snapshot is needed — but the new ids
+            // must be written back, or every launch would mint different ones.
+            store.save();
+        }
+        if rekeyed > 0 {
+            warn!("gave {rekeyed} playlist(s) with a blank or duplicate id a new id");
         }
         store
     }
@@ -507,10 +594,12 @@ impl LibraryStore {
         if self.ephemeral || self.read_only {
             return;
         }
-        self.writer
-            .write(self.path.clone(), "library", self.data.clone(), |data| {
-                serde_json::to_vec_pretty(data).map_err(|e| e.to_string())
-            });
+        self.writer.write(
+            self.path.clone(),
+            "library",
+            (self.data.clone(), self.unknown.clone()),
+            |(data, unknown)| crate::util::to_json_keeping_unknown(data, unknown),
+        );
     }
 
     /// The warning for a load that could not preserve `library.json`, or `None`
@@ -727,7 +816,7 @@ impl LibraryStore {
             info!("import: folded {folded} duplicate song row(s)");
         }
         let playlist = Playlist {
-            id: format!("pl-{:016x}", rand::random::<u64>()),
+            id: new_playlist_id(),
             name,
             tracks,
         };
@@ -745,11 +834,25 @@ impl LibraryStore {
         }
     }
 
-    pub fn rename_playlist(&mut self, id: &str, name: String) {
-        if let Some(p) = self.data.playlists.iter_mut().find(|p| p.id == id) {
-            p.name = name;
-            self.save();
+    /// Rename the playlist with `id`. Returns `true` when a name was changed.
+    ///
+    /// The name is trimmed, and a blank one is refused — the same rule
+    /// `create_playlist` applies, so a rename cannot produce the nameless row a
+    /// create never would. An unknown id or an unchanged name is a no-op.
+    pub fn rename_playlist(&mut self, id: &str, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
         }
+        let Some(p) = self.data.playlists.iter_mut().find(|p| p.id == id) else {
+            return false;
+        };
+        if p.name == name {
+            return false;
+        }
+        p.name = name.to_owned();
+        self.save();
+        true
     }
 
     /// Move the playlist with `id` to position `to` in the sidebar order.
@@ -1282,6 +1385,27 @@ mod tests {
         assert_eq!(lib.data.recently_played.len(), RECENT_CAP);
     }
 
+    /// A rename follows the same naming rule as a create: trimmed, never
+    /// blank. Unknown ids and unchanged names report "nothing changed" so the
+    /// command does not broadcast a library that did not change.
+    #[test]
+    fn rename_trims_and_refuses_blank_or_unknown() {
+        let dir = crate::util::testing::TempDir::new("library-rename");
+        let (mut lib, _writer) = temp_store(&dir);
+        let pl = lib.create_playlist("Mix".into());
+
+        assert!(!lib.rename_playlist(&pl.id, "   "), "blank is refused");
+        assert!(!lib.rename_playlist(&pl.id, ""));
+        assert_eq!(lib.data.playlists[0].name, "Mix");
+
+        assert!(lib.rename_playlist(&pl.id, "  Road Trip  "));
+        assert_eq!(lib.data.playlists[0].name, "Road Trip");
+
+        assert!(!lib.rename_playlist(&pl.id, "Road Trip"), "unchanged");
+        assert!(!lib.rename_playlist("no-such-id", "Other"), "unknown id");
+        assert_eq!(lib.data.playlists[0].name, "Road Trip");
+    }
+
     #[test]
     fn playlist_add_is_idempotent_and_remove_works() {
         let dir = crate::util::testing::TempDir::new("library");
@@ -1740,6 +1864,116 @@ mod tests {
         let reloaded = LibraryStore::load(dir.path(), &writer);
         assert_eq!(reloaded.data.liked.len(), 1);
         assert_eq!(reloaded.data.liked[0].id, "kept");
+    }
+
+    /// A field a newer version added at the top of `library.json` survives this
+    /// version loading the file, changing the library and saving it. Before,
+    /// the save rewrote the document from the three fields this version knows,
+    /// so running an older build once deleted the newer build's data.
+    #[test]
+    fn top_level_fields_from_a_newer_version_survive_a_save() {
+        let dir = crate::util::testing::TempDir::new("library-unknown-fields");
+        std::fs::write(
+            dir.join("library.json"),
+            r#"{
+                "liked": [],
+                "recently_played": [],
+                "playlists": [],
+                "followed_artists": [{"id": "UC1", "name": "Someone"}],
+                "schema": 7
+            }"#,
+        )
+        .expect("seed library.json");
+
+        let (mut lib, writer) = temp_store(&dir);
+        lib.toggle_like(track("kept"));
+        assert!(writer.flush(), "the save must reach disk");
+
+        let on_disk: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.join("library.json")).expect("read library.json"),
+        )
+        .expect("valid JSON");
+        assert_eq!(on_disk["followed_artists"][0]["name"], "Someone");
+        assert_eq!(on_disk["schema"], 7);
+        assert_eq!(on_disk["liked"][0]["id"], "kept", "and the change itself");
+
+        // The file still loads cleanly — nothing was duplicated or quarantined.
+        let reloaded = LibraryStore::load(dir.path(), &writer);
+        assert_eq!(reloaded.data.liked.len(), 1);
+        assert!(reloaded.load_warning().is_none());
+        assert!(!dir.join("library.json.bad").exists());
+    }
+
+    /// Playlists that share an id (or have none) are re-keyed at load so each
+    /// can be addressed on its own: before this, deleting one of two playlists
+    /// with the same id deleted both. The first holder keeps the id, nothing is
+    /// dropped, and the new ids are saved so they are stable across launches.
+    #[test]
+    fn playlists_with_blank_or_duplicate_ids_get_their_own_id_at_load() {
+        let dir = crate::util::testing::TempDir::new("library-rekey");
+        std::fs::write(
+            dir.join("library.json"),
+            r#"{"liked":[],"recently_played":[],"playlists":[
+                {"id":"a","name":"First","tracks":[]},
+                {"id":"","name":"Blank","tracks":[]},
+                {"id":"a","name":"Twin","tracks":[]},
+                {"id":"b","name":"Other","tracks":[]},
+                {"id":"  ","name":"Spaces","tracks":[]}
+            ]}"#,
+        )
+        .expect("seed library.json");
+
+        let (mut lib, writer) = temp_store(&dir);
+        let ids: Vec<String> = lib.data.playlists.iter().map(|p| p.id.clone()).collect();
+        let names: Vec<&str> = lib.data.playlists.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["First", "Blank", "Twin", "Other", "Spaces"]);
+        assert_eq!(ids[0], "a", "the first holder keeps its id");
+        assert_eq!(ids[3], "b");
+        let unique: std::collections::HashSet<&String> = ids.iter().collect();
+        assert_eq!(unique.len(), 5, "every playlist has its own id: {ids:?}");
+        assert!(ids.iter().all(|id| !id.trim().is_empty()));
+
+        // The ids were written back: the next launch sees the same ones.
+        assert!(writer.flush());
+        let reloaded = LibraryStore::load(dir.path(), &writer);
+        let reloaded_ids: Vec<String> = reloaded
+            .data
+            .playlists
+            .iter()
+            .map(|p| p.id.clone())
+            .collect();
+        assert_eq!(reloaded_ids, ids);
+
+        // And the reason it matters: deleting the twin leaves the original.
+        lib.delete_playlist(&ids[2]);
+        let left: Vec<&str> = lib.data.playlists.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(left, ["First", "Blank", "Other", "Spaces"]);
+    }
+
+    /// A minted id never collides with an id that is already in the file, even
+    /// one that belongs to a playlist further down the list.
+    #[test]
+    fn a_minted_playlist_id_avoids_every_existing_id() {
+        let playlist = |id: &str| Playlist {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            tracks: Vec::new(),
+        };
+        let mut playlists = vec![playlist("x"), playlist("x"), playlist("taken")];
+        let mut candidates = ["taken", "x", "fresh"].into_iter();
+        let rekeyed = rekey_unusable_playlist_ids(&mut playlists, || {
+            candidates.next().expect("enough candidates").to_owned()
+        });
+        assert_eq!(rekeyed, 1);
+        let ids: Vec<&str> = playlists.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["x", "fresh", "taken"]);
+
+        // A clean list is left alone and mints nothing.
+        let mut clean = vec![playlist("one"), playlist("two")];
+        assert_eq!(
+            rekey_unusable_playlist_ids(&mut clean, || unreachable!("nothing to mint")),
+            0
+        );
     }
 
     /// The mirror image: a mutation is queued at call time, so dropping the store

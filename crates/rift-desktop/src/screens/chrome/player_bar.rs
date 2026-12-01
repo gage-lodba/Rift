@@ -50,14 +50,23 @@ pub fn player_bar(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, rec
     let cover_y = row.y + 6.0;
     let row_center_y = cover_y + NP_COVER * 0.5;
 
-    now_playing(ui, state, actions, content, cover_y, row_center_y, &theme);
+    now_playing(
+        ui,
+        state,
+        actions,
+        content,
+        controls_x(rect.x, rect.w),
+        cover_y,
+        row_center_y,
+        &theme,
+    );
     transport_controls(ui, state, actions, rect, cover_y, &theme);
     volume(ui, state, actions, content, row_center_y, &theme);
 }
 
 /// The seek row: current/duration labels and the scrubber. `position` is shown
 /// from the pointer while dragging and from `state.progress` otherwise.
-fn seek(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, row: Rect, theme: &Theme) {
+fn seek(ui: &mut Ui, state: &State, actions: &mut Vec<Action>, row: Rect, theme: &Theme) {
     let time_y = row.y + 6.0;
     let duration = state.progress.duration;
     let fraction = seek_fraction(state.progress.position, duration);
@@ -130,32 +139,33 @@ fn duration_label(duration: f64) -> String {
 #[allow(clippy::too_many_arguments)]
 fn now_playing(
     ui: &mut Ui,
-    state: &mut State,
+    state: &State,
     actions: &mut Vec<Action>,
     content: Rect,
+    controls_left: f32,
     cover_y: f32,
     row_center_y: f32,
     theme: &Theme,
 ) {
-    // Take the track out for the frame so the cover request (`&mut State`) can
-    // run while `track` is owned; put it back before returning. Cloning the
-    // whole track every frame (it has three `String`s and an artist list) would
-    // allocate on the hot path, and nothing else in the frame reads it.
-    let Some(track) = state.track.take() else {
+    let Some(track) = state.track.as_ref() else {
         return;
     };
 
     let title_style = cards::style_lh(13.0, Weight::Medium, theme.text, 17.0);
     let artist_style = cards::style_lh(12.0, Weight::Regular, theme.text_dim, 16.0);
-    let title_w = ui.text_width(&track.title, &title_style);
-    let artist_w = ui.text_width(&track.artist, &artist_style);
-    let meta_w = title_w.max(artist_w);
-
     let cover = Rect::new(content.x, cover_y, NP_COVER, NP_COVER);
     let texture = state.request_cover(&track.cover);
     cards::cover_tile(ui, cover, texture, theme.radius_sm);
 
     let meta_x = cover.right() + NP_GAP;
+    // The text block shrinks to its content but may never reach the transport
+    // controls: a long title is ellipsized (ui-spec §6.3) so it — and the like
+    // button placed after it — cannot paint over, or take clicks from, the
+    // shuffle/previous/play buttons.
+    let text_room = now_playing_text_room(meta_x, controls_left);
+    let title_w = ui.text_width(&track.title, &title_style).min(text_room);
+    let artist_w = ui.text_width(&track.artist, &artist_style).min(text_room);
+    let meta_w = title_w.max(artist_w);
     let meta_y = cover_y + (NP_COVER - 33.0) * 0.5;
     ui.text(
         Rect::new(meta_x, meta_y, meta_w, 17.0),
@@ -209,7 +219,7 @@ fn now_playing(
     let like = Rect::new(meta_x + meta_w + NP_GAP, row_center_y - 14.0, 28.0, 28.0);
     // Same identity rule as the track rows, from the cached index: the cache
     // makes this an `Arc` clone per frame instead of a scan/index rebuild.
-    let liked = state.liked_index().contains(&track);
+    let liked = state.liked_index().contains(track);
     let (icon, color) = if liked {
         (Icon::HeartFilled, theme.accent)
     } else {
@@ -218,14 +228,20 @@ fn now_playing(
     if cards::icon_button(ui, like, Id::from_str("player/like"), icon, 16.0, color).clicked {
         actions.push(Action::ToggleLike(track.clone()));
     }
+}
 
-    state.track = Some(track);
+/// The widest the now-playing text block may be: from its left edge up to the
+/// transport controls, less the like button that follows it and the gaps on
+/// both sides of that button. Never negative.
+fn now_playing_text_room(meta_x: f32, controls_left: f32) -> f32 {
+    const LIKE_W: f32 = 28.0;
+    (controls_left - NP_GAP - LIKE_W - NP_GAP - meta_x).max(0.0)
 }
 
 /// The five 36 px transport buttons, block centred in the window.
 fn transport_controls(
     ui: &mut Ui,
-    state: &mut State,
+    state: &State,
     actions: &mut Vec<Action>,
     band: Rect,
     cover_y: f32,
@@ -319,7 +335,7 @@ fn transport_controls(
 /// Volume icon + 110 px slider, right-aligned 16 px from the content edge.
 fn volume(
     ui: &mut Ui,
-    state: &mut State,
+    state: &State,
     actions: &mut Vec<Action>,
     content: Rect,
     row_center_y: f32,
@@ -340,8 +356,13 @@ fn volume(
         state.volume,
         theme,
     );
+    // Only a change is a command: while the button is merely held still the
+    // fraction repeats every frame, and each `SetVolume` goes all the way to
+    // the audio thread.
     if let Some(f) = volume.dragged_fraction {
-        actions.push(Action::SetVolume(f));
+        if (f - state.volume).abs() > f32::EPSILON {
+            actions.push(Action::SetVolume(f));
+        }
     }
     if volume.committed {
         actions.push(Action::SaveVolume);
@@ -366,6 +387,62 @@ mod tests {
 
     use crate::screens::chrome::test_support::{input_at, preview_state, VIEWPORT};
     use crate::ui::InputState;
+
+    /// A title far wider than the now-playing region is ellipsized: the text
+    /// block and the like button after it stay left of the transport controls,
+    /// so a click on Shuffle is Shuffle (the like button used to land on top of
+    /// it and take the press).
+    #[test]
+    fn a_long_title_cannot_cover_the_transport_controls() {
+        let mut ui = Ui::new();
+        let mut state = preview_state();
+        state.track = Some(rift_types::Track {
+            id: "t1".into(),
+            title: "An Extremely Long Track Title That Keeps Going ".repeat(6),
+            artist: "An Equally Long Artist Credit Line ".repeat(6),
+            album: None,
+            duration: Some(187),
+            cover: String::new(),
+            artists: Vec::new(),
+            album_id: None,
+        });
+        let player = Rect::new(0.0, 656.0, 1160.0, 84.0);
+        let controls_left = controls_x(player.x, player.w);
+        let meta_x = player.x + PLAYER_PAD_X + NP_COVER + NP_GAP;
+        let room = now_playing_text_room(meta_x, controls_left);
+        assert!(room > 0.0 && meta_x + room + NP_GAP + 28.0 + NP_GAP <= controls_left + 0.01);
+        assert_eq!(now_playing_text_room(500.0, 100.0), 0.0, "never negative");
+
+        let row_y = player.y + 1.0 + SEEK_ROW_H;
+        let shuffle = (controls_left + 18.0, row_y + 6.0 + NP_COVER * 0.5);
+        let mut actions = Vec::new();
+        let draw =
+            |ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, input: InputState| {
+                ui.begin_frame(input, VIEWPORT);
+                player_bar(ui, state, actions, player);
+                let _ = ui.end_frame();
+            };
+        draw(&mut ui, &mut state, &mut actions, input_at(shuffle, 0.0));
+        let press = InputState {
+            mouse_left_down: true,
+            mouse_left_pressed: true,
+            ..input_at(shuffle, 0.1)
+        };
+        draw(&mut ui, &mut state, &mut actions, press);
+        let release = InputState {
+            mouse_left_released: true,
+            ..input_at(shuffle, 0.2)
+        };
+        draw(&mut ui, &mut state, &mut actions, release);
+        assert!(
+            actions.iter().any(|a| matches!(a, Action::ToggleShuffle)),
+            "the shuffle button keeps its click: {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::ToggleLike(_))),
+            "the like button must not sit over the controls: {actions:?}"
+        );
+    }
 
     /// The player bar's now-playing artist name links to the profile (the old
     /// player bar used `artist_links`); clicking it must emit `OpenArtist` and

@@ -188,11 +188,20 @@ impl Controller {
             },
             TaskResult::CheckUpdate(result) => match result {
                 Ok(status) => events.push(ControllerEvent::UpdateStatus(status)),
-                Err(message) => events.push(ControllerEvent::Error(message)),
+                Err(message) => {
+                    events.push(ControllerEvent::Error(message));
+                    events.push(ControllerEvent::UpdateCheckFailed);
+                }
             },
             TaskResult::Online(online) => {
                 self.probe_in_flight = false;
                 if self.online != Some(online) {
+                    // Back online after being offline: covers that failed in
+                    // the meantime get another attempt (the UI clears its own
+                    // failed marks on the same event).
+                    if online && self.online == Some(false) {
+                        self.covers.forget_failures();
+                    }
                     self.online = Some(online);
                     events.push(ControllerEvent::Online(online));
                 }

@@ -34,8 +34,9 @@ pub(crate) fn cycle_repeat(core: &mut PlayerCore) -> RepeatMode {
     // prefetch: under repeat-one it would drag playback onto another track and
     // skip the repeat the user just asked for. Dropping the pick costs a hard cut
     // instead of a crossfade (the same trade the other stale-pick paths make) and
-    // un-arms so a fresh one can be drawn under the new mode.
-    core.pending_next = None;
+    // un-arms so a fresh one can be drawn under the new mode. The pick itself
+    // goes back to the shuffle cycle: it was reserved, not played.
+    release_pending_pick(core);
     core.crossfade_armed_for = None;
     next
 }
@@ -105,6 +106,81 @@ pub(crate) fn anchor_playing(core: &mut PlayerCore, index: usize) {
 /// this cycle is drawn at random and appended, so every track plays once before
 /// any repeats.
 pub(crate) fn pick_next(core: &mut PlayerCore, manual: bool) -> Option<usize> {
+    draw_next(core, manual).map(|(index, _)| index)
+}
+
+/// What a draw did to the shuffle history, so a reservation that is dropped
+/// without playing can be undone exactly ([`release_pending_pick`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Drawn {
+    /// The pinned pick was consumed; its bookkeeping was done when it was
+    /// reserved.
+    Pinned,
+    /// No shuffle bookkeeping changed (queue order, repeat-one).
+    Plain,
+    /// The cursor stepped forward onto an entry already in the history (Next
+    /// after Previous).
+    Replayed,
+    /// A track not yet played this cycle was appended and the cursor moved
+    /// onto it.
+    Appended,
+}
+
+/// Draw the next track for a crossfade prefetch and pin it in `pending_next`.
+///
+/// The draw advances the shuffle bookkeeping as if the pick had played — that
+/// is what lets the crossfade commit or the natural end reuse it instead of
+/// drawing again. Whether it *appended* the pick is recorded, because a pin
+/// that is later dropped unplayed has to take an appended entry back out.
+pub(crate) fn reserve_next(core: &mut PlayerCore) -> Option<usize> {
+    let (next, drawn) = draw_next(core, false)?;
+    core.pending_next = Some(next);
+    // A consumed pin (only if one was already set) keeps the flag its own
+    // reservation recorded.
+    if drawn != Drawn::Pinned {
+        core.pending_next_appended = drawn == Drawn::Appended;
+    }
+    Some(next)
+}
+
+/// Drop the crossfade pin **without playing it**, handing the pick back to the
+/// shuffle cycle.
+///
+/// [`reserve_next`] left the pick in the history with the cursor on it, as if
+/// it had played. Merely clearing the pin left that in place: the cycle counted
+/// a track that never played (it was not drawn again until the next cycle — a
+/// queue edit or a mode change in the last seconds of a song silently dropped a
+/// track from the shuffle), and the cursor named a track other than the one
+/// playing, so Previous stepped "back" onto the current track.
+///
+/// The reservation is undone only while it is still exactly in place — the
+/// cursor on the pick, the playing track right before it. Then the cursor
+/// returns to the playing track, and an entry the reservation appended leaves
+/// the history (back into the draw pool); an older entry it merely stepped onto
+/// stays, so Next still replays forward into it.
+pub(crate) fn release_pending_pick(core: &mut PlayerCore) {
+    let Some(pick) = core.pending_next.take() else {
+        return;
+    };
+    let appended = std::mem::take(&mut core.pending_next_appended);
+    if !core.shuffle {
+        return;
+    }
+    let cursor = core.shuffle_cursor;
+    let in_place = cursor > 0
+        && core.shuffle_history.get(cursor) == Some(&pick)
+        && core.shuffle_history.get(cursor - 1).copied() == core.current;
+    if !in_place {
+        return;
+    }
+    if appended && cursor + 1 == core.shuffle_history.len() {
+        core.shuffle_history.pop();
+    }
+    core.shuffle_cursor = cursor - 1;
+}
+
+/// The draw behind [`pick_next`] and [`reserve_next`].
+fn draw_next(core: &mut PlayerCore, manual: bool) -> Option<(usize, Drawn)> {
     let len = core.queue.len();
     let cur = core.current?;
     if len == 0 {
@@ -113,6 +189,7 @@ pub(crate) fn pick_next(core: &mut PlayerCore, manual: bool) -> Option<usize> {
     // A crossfade may have already drawn the next track (advancing the shuffle
     // bookkeeping as it did). Honour that pick so it isn't drawn twice.
     if let Some(i) = core.pending_next.take() {
+        core.pending_next_appended = false;
         if i < len {
             // Normally the cursor already names the pick — `pick_next` left it on
             // the entry it reserved when it drew it — and this only moves the
@@ -123,17 +200,17 @@ pub(crate) fn pick_next(core: &mut PlayerCore, manual: bool) -> Option<usize> {
             // point, or it is missing from the played set and still in the draw
             // pool, so the next Next can redraw it.
             anchor_playing(core, i);
-            return Some(i);
+            return Some((i, Drawn::Pinned));
         }
     }
     if !manual && core.repeat == RepeatMode::One {
-        return Some(cur);
+        return Some((cur, Drawn::Plain));
     }
     if core.shuffle && len > 1 {
         // Previous left the cursor behind the front: replay forward.
         if core.shuffle_cursor + 1 < core.shuffle_history.len() {
             core.shuffle_cursor += 1;
-            return Some(core.shuffle_history[core.shuffle_cursor]);
+            return Some((core.shuffle_history[core.shuffle_cursor], Drawn::Replayed));
         }
         let pool: Vec<usize> = (0..len)
             .filter(|i| !core.shuffle_history.contains(i))
@@ -167,20 +244,78 @@ pub(crate) fn pick_next(core: &mut PlayerCore, manual: bool) -> Option<usize> {
         };
         core.shuffle_history.push(pick);
         core.shuffle_cursor = core.shuffle_history.len() - 1;
-        return Some(pick);
+        return Some((pick, Drawn::Appended));
     }
-    if cur + 1 < len {
-        Some(cur + 1)
+    let next = if cur + 1 < len {
+        cur + 1
     } else if manual || core.repeat == RepeatMode::All {
-        Some(0)
+        0
     } else {
-        None
+        return None;
+    };
+    Some((next, Drawn::Plain))
+}
+
+/// What a transport request asks for.
+///
+/// The in-app button and the OS "play/pause" key are a [`Toggle`]; the OS's
+/// *discrete* Play and Pause commands (MPRIS `Play`/`Pause`, the SMTC buttons,
+/// a headset's ear-detect pause, `playerctl pause`) are idempotent requests for
+/// a state, and must not flip a transport that is already there — a `Pause`
+/// that arrives while paused would otherwise resume out loud.
+///
+/// [`Toggle`]: TransportIntent::Toggle
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransportIntent {
+    /// Flip play/pause (resume a stopped track, cancel an in-flight load).
+    Toggle,
+    /// Make sure audio is playing; a no-op while playing or loading.
+    Play,
+    /// Make sure audio is silent; a no-op while paused or stopped.
+    Pause,
+}
+
+/// The single transport step an intent maps to in a given state. Pure for
+/// testing; [`transport`] performs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TransportStep {
+    /// Nothing to do: the transport is already where the intent wants it.
+    None,
+    /// Pause the playing track.
+    Pause,
+    /// Resume the paused track.
+    Resume,
+    /// Start the stopped current track again.
+    Replay,
+    /// Cancel the in-flight load.
+    CancelLoad,
+}
+
+/// Decide the step for `intent` in `state`.
+pub(crate) fn transport_step(state: PlaybackState, intent: TransportIntent) -> TransportStep {
+    use TransportIntent as I;
+    match (state, intent) {
+        (PlaybackState::Playing, I::Toggle | I::Pause) => TransportStep::Pause,
+        (PlaybackState::Playing, I::Play) => TransportStep::None,
+        (PlaybackState::Paused, I::Toggle | I::Play) => TransportStep::Resume,
+        (PlaybackState::Paused, I::Pause) => TransportStep::None,
+        (PlaybackState::Stopped, I::Toggle | I::Play) => TransportStep::Replay,
+        (PlaybackState::Stopped, I::Pause) => TransportStep::None,
+        // A load is "about to make sound": Toggle and Pause both cancel it,
+        // Play lets it finish.
+        (PlaybackState::Loading, I::Toggle | I::Pause) => TransportStep::CancelLoad,
+        (PlaybackState::Loading, I::Play) => TransportStep::None,
     }
 }
 
 /// Toggle play/pause, resume a stopped track, or cancel an in-flight load.
-/// Shared by the `toggle_play` command and the OS media keys.
+/// The `toggle_play` command and the OS play/pause key.
 pub(crate) fn toggle_playback(backend: &Arc<BackendInner>) {
+    transport(backend, TransportIntent::Toggle);
+}
+
+/// Apply a transport request (see [`TransportIntent`]).
+pub(crate) fn transport(backend: &Arc<BackendInner>, intent: TransportIntent) {
     enum Action {
         None,
         Emit(PlaybackState),
@@ -189,25 +324,26 @@ pub(crate) fn toggle_playback(backend: &Arc<BackendInner>) {
     }
     let action = {
         let mut core = backend.player.core.lock_safe();
-        match core.state {
-            PlaybackState::Playing => {
+        match transport_step(core.state, intent) {
+            TransportStep::None => Action::None,
+            TransportStep::Pause => {
                 let _ = backend.player.audio.send(AudioCmd::Pause);
                 core.state = PlaybackState::Paused;
                 Action::Emit(PlaybackState::Paused)
             }
-            PlaybackState::Paused => {
+            TransportStep::Resume => {
                 let _ = backend.player.audio.send(AudioCmd::Resume);
                 core.state = PlaybackState::Playing;
                 Action::Emit(PlaybackState::Playing)
             }
-            PlaybackState::Stopped => match core.current {
+            TransportStep::Replay => match core.current {
                 Some(i) => Action::Replay(i),
                 None => Action::None,
             },
             // Cancel an in-flight load: the same cancellation `stop` applies —
             // bumping the generation is what makes the pending fetch discard
             // itself when it lands.
-            PlaybackState::Loading => {
+            TransportStep::CancelLoad => {
                 cancel_playback(&mut core);
                 // Same rule as `stop`: invalidate a queued crossfade command
                 // before its `Stop` is processed.
@@ -324,6 +460,18 @@ fn advance_to(backend: &Arc<BackendInner>, next: Option<usize>) {
 /// following Next replays the track you came from.
 pub(crate) fn pick_prev(core: &mut PlayerCore) -> Option<usize> {
     let cur = core.current?;
+    // Previous supersedes a prefetched crossfade: the reserved pick goes back
+    // to the cycle, which also puts the cursor back on the playing track so the
+    // step below starts from the right place.
+    release_pending_pick(core);
+    // Belt and braces for the one path that leaves the cursor ahead on purpose
+    // (a crossfade target that failed to decode stays marked as played): step
+    // back from the playing track, not from whatever the cursor names.
+    if core.shuffle && core.shuffle_history.get(core.shuffle_cursor) != Some(&cur) {
+        if let Some(at) = core.shuffle_history.iter().position(|i| *i == cur) {
+            core.shuffle_cursor = at;
+        }
+    }
     let prev = if core.position > 3.0 {
         cur
     } else if core.shuffle && core.queue.len() > 1 {
@@ -360,10 +508,96 @@ pub(crate) fn cancel_playback(core: &mut PlayerCore) {
     // the same reason `claim_play` advances by two: a cancellation must never
     // hand a new play the id a crossfade already started under.
     core.generation += 2;
-    core.pending_next = None;
+    release_pending_pick(core);
     core.crossfade_armed_for = None;
     core.state = PlaybackState::Stopped;
     core.position = 0.0;
+}
+
+/// How a seek names its target.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SeekTo {
+    /// An absolute position in seconds (the in-app seek bar, an OS
+    /// "set position").
+    Absolute(f64),
+    /// An offset in seconds from the current position; negative is backwards
+    /// (an OS "seek by" / fast-forward / rewind).
+    Relative(f64),
+}
+
+/// The position a seek lands on: `to` resolved against the current `position`
+/// and clamped into `0.0..=duration`. `None` for NaN means "no seek".
+///
+/// NaN is ignored rather than mapped to 0.0: jumping to the start on a bad
+/// command is worse than not seeking at all, and (unlike volume) there is no
+/// persisted value to keep consistent. Infinity clamps into the track's range.
+pub(super) fn seek_position(to: SeekTo, position: f64, duration: f64) -> Option<f64> {
+    let target = match to {
+        SeekTo::Absolute(target) => target,
+        SeekTo::Relative(offset) => position + offset,
+    };
+    (!target.is_nan()).then(|| target.clamp(0.0, duration.max(0.0)))
+}
+
+/// Seek the current track.
+///
+/// No-op unless playback is playing or paused, and a non-finite (`NaN`) target
+/// is ignored rather than stored. Emits a [`BackendEvent::Progress`] so the
+/// seek bar lands immediately rather than waiting for the next audio-thread
+/// tick, and re-syncs the OS media session and Discord, which both extrapolate
+/// the position from the last value they were given.
+///
+/// Shared by the application's `seek` command and the OS media session (a seek
+/// bar dragged in the desktop's media widget, `playerctl position`): the
+/// session advertises seeking, so the request has to do something.
+pub(crate) fn seek(backend: &BackendInner, to: SeekTo) {
+    let (progress, pstate, seek_epoch) = {
+        let mut core = backend.player.core.lock_safe();
+        if core.state != PlaybackState::Playing && core.state != PlaybackState::Paused {
+            return;
+        }
+        // Resolved under the lock, so a relative seek is relative to the
+        // position this same critical section replaces.
+        let Some(position) = seek_position(to, core.position, core.duration) else {
+            // A NaN position would wedge the seek bar and the crossfade arm
+            // permanently (every comparison with it is false, so nothing can
+            // ever reset it). Do nothing rather than jumping to the start.
+            tracing::warn!("ignoring a non-finite seek position");
+            return;
+        };
+        core.position = position;
+        // Record the seek for a crossfade that is mid-acknowledgement: the
+        // audio thread may apply this seek to the *incoming* track after the
+        // crossfade command, so the commit must not reset the bar to zero.
+        core.seek_epoch = core.seek_epoch.wrapping_add(1);
+        core.seek_target = position;
+        // Any seek un-arms the crossfade watcher so the arm is re-evaluated from
+        // the new position: a backward seek out of the overlap window has to be
+        // able to arm again later. A pick that is already pinned stays pinned
+        // (the watcher will not arm a second one while it is), so a seek inside
+        // the window does not start a second prefetch.
+        core.crossfade_armed_for = None;
+        (
+            Progress {
+                position: core.position,
+                duration: core.duration,
+            },
+            core.state,
+            core.seek_epoch,
+        )
+    };
+    // The epoch travels with the seek: position ticks the audio thread measured
+    // before it applied this one carry the old epoch and are dropped by the
+    // event loop instead of putting the old position back.
+    let _ = backend
+        .player
+        .audio
+        .send(AudioCmd::Seek(progress.position, seek_epoch));
+    backend.emit(BackendEvent::Progress(progress));
+    // Both mirrors show a clock that runs from the last position they were
+    // given, so a seek has to be told to them or they keep the old time.
+    backend.media.set_state(pstate, progress.position);
+    backend.discord.set_state(pstate, progress.position);
 }
 
 pub(crate) fn stop(backend: &Arc<BackendInner>) {
@@ -371,6 +605,8 @@ pub(crate) fn stop(backend: &Arc<BackendInner>) {
         let mut core = backend.player.core.lock_safe();
         cancel_playback(&mut core);
     }
+    // A stopped player has no "next" to keep a whole track in memory for.
+    backend.player.prefetched.lock_safe().clear();
     // Drop a crossfade command that may already be queued ahead of this Stop;
     // otherwise the audio thread could start it before it gets to the Stop.
     backend

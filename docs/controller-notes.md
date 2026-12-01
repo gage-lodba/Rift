@@ -77,7 +77,7 @@ Already true today (unchanged public surface): `Controller::new_preview()`,
 
 ```rust
 for event in self.controller.poll() { self.apply_controller_event(event); }
-let requests = std::mem::take(&mut self.state.cover_requests);
+let requests = self.state.covers.borrow_mut().take_requests();
 for url in requests { self.controller.request_cover(url); }
 ```
 
@@ -100,7 +100,11 @@ Additions the Lead integrates in `app.rs` (§8 has the full apply code):
    Search button. `App::navigate` drops a pending debounce so a live search
    cannot yank the user back, and the box emits `Action::SearchBlur` when it
    loses focus (the user clicked another control) so the pending search is
-   cancelled instead of switching views ~300 ms later.
+   cancelled instead of switching views ~300 ms later. A debounced query equal
+   to `search.shown_query` (the edit only added or removed surrounding
+   whitespace — the box holds raw text, the search runs on the trimmed one)
+   shows the results already there instead of clearing them and issuing the
+   identical request again; an explicit submit still re-runs the search.
 3. **Search sub-tabs** — the `SetSearchTab(tab)` arm forwards
    `self.controller.dispatch(Action::SetSearchTab(tab))`; the controller lazily
    fetches artists/albums once per submitted query (old UI behaviour), remembers
@@ -110,9 +114,14 @@ Additions the Lead integrates in `app.rs` (§8 has the full apply code):
    for the cleared query can't repopulate the results (old `on_search_clear`).
 5. **New `ControllerEvent` arms** — during drain (§8).
 6. **Launch update banner** — the existing `UpdateStatus` arm should also set
-   `state.update_banner = Some(status.clone())` when `status.update_available`,
-   as the old app did from its launch check. The controller already triggers the
-   check itself after bootstrap, so no extra call is needed.
+   `state.update_banner = Some(status.clone())` when `status.update_available`
+   **and `state.update_notifications` is on** (the banner is the notification;
+   a manual "Check now" with notifications off reports through the Settings row
+   only). The controller already triggers the check itself after bootstrap, so
+   no extra call is needed. `state.update_checking` is set while a check is in
+   flight (bootstrap with notifications on, or `Action::CheckUpdate`) and
+   cleared by `UpdateStatus` or `UpdateCheckFailed`; the Settings row shows
+   "Checking…" only while it is set and "Not checked yet" otherwise.
 
 `Action`s that `app.rs` applies locally and never needs to forward to the
 controller: `Navigate`, `SearchQueryChanged` (except the empty-box
@@ -285,14 +294,21 @@ error) renders "No results." rather than "Searching...".
 
 ## 7. Cover art
 
-`State::request_cover(url)` (unchanged) pushes into `state.cover_requests`;
-`app.tick()` hands each URL to `Controller::request_cover(url)`. Then:
+`State::request_cover(&self, url)` records the request in the state's
+interior-mutable `CoverCache` (`state.covers`; it takes `&self` so drawing code
+can hold shared borrows of the model while it asks for covers);
+`app.tick()` takes the queued URLs (`CoverCache::take_requests`) and hands each
+to `Controller::request_cover(url)`. Then:
 
 1. **De-dupe** — `CoverTracker` (`src/cover.rs`) keeps the controller-authoritative
    set of in-flight URLs and known-failed URLs (bounded to 1024 remembered
    failures, FIFO). A URL is fetched at most once while in flight; a known-bad
-   URL is never retried this session and immediately yields
-   `ControllerEvent::CoverFailed(url)` so the UI renders its fallback tile.
+   URL is not retried and immediately yields
+   `ControllerEvent::CoverFailed(url)` so the UI renders its fallback tile —
+   until the reachability probe reports offline → online, when the tracker
+   forgets its failures (`CoverTracker::forget_failures`) and `App` clears the
+   `CoverEntry::failed` marks, so covers that failed while offline are fetched
+   once more.
    Preview mode has no HTTP client, so requests fail immediately the same way.
 2. **Fetch** — `commands::live::LiveCommands::fetch_cover` spawns a task on the backend
    runtime that calls `BackendHandle::fetch_image(url)` (the backend's shared
@@ -407,7 +423,8 @@ Page replies carry `Result` (plus the page id) and a matching `Err` sets
 | `OpenPlaylist(String)` (`rift://open_playlist`) | `OpenPlaylist(id)` (navigate) |
 
 Async command completions become: `SearchResults`, `SearchArtists`,
-`SearchAlbums`, `ArtistPage`, `ArtistSongs`, `AlbumPage`, `UpdateStatus`,
+`SearchAlbums`, `ArtistPage`, `ArtistSongs`, `AlbumPage`, `UpdateStatus`
+(or `Error` + `UpdateCheckFailed` when the check itself failed),
 `Cover`/`CoverFailed`, `OpenPlaylist`+`Notice` (YT import),
 `Error` (failed playback/search/page/import/path validation), `Online`.
 
@@ -418,7 +435,10 @@ app asks the backend instead. `Controller` spawns
 `BackendHandle::is_online()` (the backend's HEAD-request probe, 2 s cap, "reached
 a youtube.com host" rule shared with the download-retry logic) once from
 `bootstrap()` and then at most every `ONLINE_PROBE_INTERVAL = 10 s`, and only
-when no probe is already in flight. A changed result emits
+when no probe is already in flight (`probe_due`). A probe that has been
+unanswered for `ONLINE_PROBE_LOST_AFTER = 30 s` is written off — its task was
+dropped without reporting — so one lost reply cannot end probing for the
+session. A changed result emits
 `ControllerEvent::Online(bool)`; `app.rs` sets `state.online` (the existing
 `track_unavailable`/row-greying logic keeps working). `Controller::online()`
 returns the last observed value for callers that cannot wait for a drain.

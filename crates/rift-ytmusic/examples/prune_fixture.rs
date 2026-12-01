@@ -12,6 +12,8 @@
 //! ```
 //!
 //! Kinds: `tracks`, `artists`, `albums`, `album`, `artist`, `playlist`, `next`.
+//! `playlist` takes either kind of playlist response: the first page
+//! (`browse` with a `VL…` id) or the response to a continuation token.
 
 use std::fs;
 use std::path::Path;
@@ -31,6 +33,8 @@ const LIST_ROOTS: &[&str] = &[
     "musicVideoType",
     "musicResponsiveHeaderRenderer",
     "musicImmersiveHeaderRenderer",
+    // The header a plain uploader's channel page is served with.
+    "musicVisualHeaderRenderer",
     "subscriberCountText",
     "bottomEndpoint",
     "musicCarouselShelfRenderer",
@@ -42,10 +46,16 @@ const LIST_ROOTS: &[&str] = &[
 const NEXT_ROOTS: &[&str] = &["longBylineText"];
 
 /// Playlist pages: the item list, the header name, and the continuation node.
+///
+/// `continuationItemRenderer` is the element that carries the next-page token.
+/// It sits in the same array as the rows and is not a row, so without a root of
+/// its own the walk drops it — and the fixture then "proves" pagination with
+/// whichever other token the page happens to carry.
 const PLAYLIST_ROOTS: &[&str] = &[
     "musicResponsiveListItemRenderer",
     "musicVideoType",
     "musicResponsiveHeaderRenderer",
+    "continuationItemRenderer",
 ];
 
 /// Keys the parsers read, plus the container keys the walk must pass through to
@@ -80,6 +90,10 @@ const KEEP_KEYS: &[&str] = &[
     "playlistPanelVideoRenderer",
     "continuations",
     "tabs",
+    // --- a playlist continuation response: rows arrive as an append action ---
+    "onResponseReceivedActions",
+    "appendContinuationItemsAction",
+    "continuationItems",
     // --- renderers and the containers they hang off ---
     "header",
     "musicResponsiveListItemRenderer",
@@ -155,11 +169,13 @@ impl Kind {
                 .unwrap_or_else(|| "<none>".to_owned()),
             Kind::Playlist => {
                 let page = raw::playlist_page(v);
+                // The token itself, not just whether there is one: a page can
+                // carry several continuations, and a pruned copy that kept the
+                // wrong one still "has a continuation". The row count is here
+                // for the same reason — it is what the page walk branches on.
                 format!(
-                    "name={:?} cont={} {:?}",
-                    page.name,
-                    page.continuation.is_some(),
-                    page.tracks
+                    "name={:?} cont={:?} items={} {:?}",
+                    page.name, page.continuation, page.items_seen, page.tracks
                 )
             }
             Kind::Next => format!("{:?}", raw::track_credits(v, video_id)),
@@ -250,7 +266,12 @@ fn compact(kind: Kind, original: &Value, browse_id: &str, opts: &Opts) -> Value 
                 );
             }
         }
-        // The header is located by recursive search, so any shape works.
+        // Written at `/header`, the first place the parser looks. That is not
+        // where a live album page keeps it (recorded 2026-11-27: under
+        // `tabs/0/…/sectionListRenderer/contents/0`), so an album fixture
+        // proves the header's *fields*, not its location; the parse comparison
+        // below still refuses a page where this search and the parser disagree
+        // about which header is the page's.
         if let Some(header) = first_of(original, "musicResponsiveHeaderRenderer") {
             out.insert(
                 "header".to_owned(),
@@ -270,6 +291,16 @@ fn compact(kind: Kind, original: &Value, browse_id: &str, opts: &Opts) -> Value 
             if let Some(header) = original.get("header") {
                 if let Some(kept) = prune(header, opts) {
                     out.insert("header".to_owned(), kept);
+                }
+            }
+        }
+        if kind == Kind::Playlist {
+            // The response to a continuation token has no `contents` at all:
+            // its rows, and the token for the page after it, arrive as an
+            // action that appends them to the shelf.
+            if let Some(actions) = original.get("onResponseReceivedActions") {
+                if let Some(kept) = prune(actions, opts) {
+                    out.insert("onResponseReceivedActions".to_owned(), kept);
                 }
             }
         }
@@ -443,14 +474,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         eprintln!("REFUSING TO WRITE: pruning changed the parse result.");
         let (b, a) = (before.as_bytes(), after.as_bytes());
-        let at = b.iter().zip(a).position(|(x, y)| x != y).unwrap_or(0);
-        let from = at.saturating_sub(200);
+        // No differing byte in the common prefix means one string is a prefix
+        // of the other: they diverge where the shorter one ends.
+        let at = b
+            .iter()
+            .zip(a)
+            .position(|(x, y)| x != y)
+            .unwrap_or(b.len().min(a.len()));
+        // Debug output keeps non-ASCII text as-is, so a byte offset can fall
+        // inside a character; step back to a boundary valid in both strings
+        // before slicing (the bytes before `at` are identical, so one boundary
+        // serves both).
+        let mut from = at.saturating_sub(200);
+        while from > 0 && !before.is_char_boundary(from) {
+            from -= 1;
+        }
         eprintln!("first difference at byte {at}");
         eprintln!("before: …{}", truncate(&before[from..], 600));
-        eprintln!(
-            "after:  …{}",
-            truncate(&after[from.min(after.len())..], 600)
-        );
+        eprintln!("after:  …{}", truncate(&after[from..], 600));
         std::process::exit(1);
     }
 

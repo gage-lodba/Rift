@@ -11,6 +11,8 @@ impl Controller {
     /// preview mode there is no HTTP client, so the URL fails immediately and the
     /// UI shows the fallback instead of waiting forever.
     pub fn request_cover(&mut self, url: String) {
+        // Trimmed here and in `State::request_cover` alike: the reply is keyed
+        // by this string, and the UI looks its entry up by the same one.
         let url = url.trim().to_string();
         if url.is_empty() {
             return;

@@ -30,4 +30,4 @@ pub use header::{
     HEAD_BTN_PAD_X, PLAY_ALL_PAD_X,
 };
 pub use list::{list_height, track_list, TrackListOpts};
-pub use menu::{open_track_menu, track_menu_entries};
+pub use menu::{is_pinned, open_track_menu, track_menu_entries};

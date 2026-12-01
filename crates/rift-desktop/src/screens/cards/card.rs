@@ -33,7 +33,7 @@ pub fn card_height(cover: f32) -> f32 {
 #[allow(clippy::too_many_arguments)] // immediate-mode widget: explicit style/layout args are the API
 pub fn card(
     ui: &mut Ui,
-    state: &mut State,
+    state: &State,
     rect: Rect,
     id: Id,
     cover_url: &str,

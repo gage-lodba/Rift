@@ -3,11 +3,9 @@
 use std::collections::HashSet;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use crate::context::home;
 use crate::error::{Error, Result};
-
-/// Google's consent cookie sent with anonymous requests.
-pub const CONSENT_COOKIE: &str = "SOCS=CAISAiAD";
+use crate::transport;
+use crate::wait::{SingleFlight, Turn};
 
 #[derive(Default)]
 struct Pool {
@@ -33,14 +31,58 @@ fn lock_pool() -> MutexGuard<'static, Pool> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Keeps an empty pool to one home-page fetch at a time, shared by every
+/// request that is waiting for an id.
+///
+/// Process-wide like the pool it fills: the metadata client and the stream
+/// resolver draw on the same ids, so they share the fetch as well.
+static FETCH: SingleFlight = SingleFlight::new();
+
 /// Get a usable visitor-data id, fetching a fresh one if none are available.
+///
+/// An empty pool is filled by one fetch however many requests arrive together:
+/// the first fetches, the rest wait and take the id it pooled. Before, each of
+/// N concurrent first requests fetched the home page and pooled an id of its
+/// own.
+///
+/// # Errors
+///
+/// Returns [`Error::Http`] when the home page cannot be fetched and
+/// [`Error::Bootstrap`] when it carries no visitor id. A request that was
+/// waiting on another request's fetch gets [`Error::Bootstrap`] with that
+/// fetch's failure in it rather than a fetch of its own: N requests waiting on
+/// a failing page would otherwise fail one after another, N timeouts deep.
+/// Nothing is remembered — the next call that finds the pool empty fetches
+/// again.
 pub async fn visitor_data(http: &reqwest::Client, user_agent: &str) -> Result<String> {
     if let Some(id) = reusable_id() {
         return Ok(id);
     }
-    let id = fetch(http, user_agent).await?;
-    lock_pool().ids.push(id.clone());
-    Ok(id)
+    match FETCH.turn(reusable_id).await {
+        Turn::Ready(id) => Ok(id),
+        Turn::Lead(lead) => {
+            let fetched = fetch(http, user_agent).await;
+            match &fetched {
+                Ok(id) => {
+                    let mut pool = lock_pool();
+                    // Only a usable, new id joins the pool. A banned id (the
+                    // server handed back one it already rejected) is never
+                    // selectable, so pushing it would grow `ids` by one dead
+                    // entry per call.
+                    if !pool.banned.contains(id) && !pool.ids.contains(id) {
+                        pool.ids.push(id.clone());
+                    }
+                    drop(pool);
+                    lead.landed(None);
+                }
+                Err(error) => lead.landed(Some(error.to_string())),
+            }
+            fetched
+        }
+        Turn::Failed(why) => Err(Error::Bootstrap(format!(
+            "the visitor data fetch this request was waiting for failed: {why}"
+        ))),
+    }
 }
 
 /// The id the pool would hand out right now, if any. Split out so the
@@ -64,24 +106,11 @@ pub fn ban(id: &str) {
     p.ids.retain(|i| i != id);
 }
 
-/// Largest home-page body the visitor scrape will buffer.
-///
-/// The page is a few hundred kilobytes; this is a generous ceiling that still
-/// stops a broken (or hostile) response from growing the scrape buffer for as
-/// long as it keeps sending. The request's own 30 s timeout bounds time, not
-/// bytes.
-const HOME_MAX_BYTES: usize = 2 * 1024 * 1024;
-
 async fn fetch(http: &reqwest::Client, user_agent: &str) -> Result<String> {
-    let resp = http
-        .get(home())
-        .header(reqwest::header::USER_AGENT, user_agent)
-        .header(reqwest::header::COOKIE, CONSENT_COOKIE)
-        .send()
-        .await?
-        // A non-success page cannot carry a usable `visitorData`; report the
-        // status instead of the generic "home page did not expose visitor data".
-        .error_for_status()?;
+    // The shared home-page request: a non-success page cannot carry a usable
+    // `visitorData`, so its status is the error rather than the generic "home
+    // page did not expose visitor data".
+    let resp = transport::get_home_page(http, user_agent).await?;
 
     // The cookie is read before the body because it is the cheaper source, but
     // it is not enough on its own: `YouTube` currently sets `__Secure-YEC=` with
@@ -90,23 +119,26 @@ async fn fetch(http: &reqwest::Client, user_agent: &str) -> Result<String> {
     // confirm you're not a bot" for it — so an empty cookie has to fall through
     // to the `visitorData` literal embedded in the page.
     let yec = yec_from_cookie(&resp);
-    let body = read_home_body(resp).await?;
+    let body = transport::read_home_page(resp)
+        .await
+        .map_err(oversized_page_is_a_bootstrap_failure)?;
     resolve_visitor(yec, &body)
         .ok_or_else(|| Error::Bootstrap("home page did not expose visitor data".into()))
 }
 
-/// Read the home page with a hard size ceiling (see [`HOME_MAX_BYTES`]).
-async fn read_home_body(mut resp: reqwest::Response) -> Result<String> {
-    let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
-        if body.len() + chunk.len() > HOME_MAX_BYTES {
-            return Err(Error::Bootstrap(
-                "home page body is too large to scrape visitor data".into(),
-            ));
+/// Report a home page over the scrape ceiling as what it means here: no
+/// anonymous session could be established.
+///
+/// The shared reader reports the size ([`Error::ResponseTooLarge`]), which is
+/// right for an innertube response and says nothing useful about a scrape —
+/// the caller never asked for this page. Every other failure passes through.
+fn oversized_page_is_a_bootstrap_failure(error: Error) -> Error {
+    match error {
+        Error::ResponseTooLarge { .. } => {
+            Error::Bootstrap("home page body is too large to scrape visitor data".into())
         }
-        body.extend_from_slice(&chunk);
+        other => other,
     }
-    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 /// Choose the visitor id from one home-page response.
@@ -171,6 +203,16 @@ pub(crate) fn seed_pool_for_test(ids: &[&str]) {
     let mut p = lock_pool();
     p.ids = ids.iter().map(|id| (*id).to_owned()).collect();
     p.banned.clear();
+}
+
+/// The ids the pool currently holds, in order.
+///
+/// For asserting what a fetch *left* in the pool, which the id a call returned
+/// cannot show: N concurrent first requests used to pool N ids. As with
+/// [`seed_pool_for_test`], the caller holds [`pool_gate`].
+#[cfg(test)]
+pub(crate) fn pooled_ids_for_test() -> Vec<String> {
+    lock_pool().ids.clone()
 }
 
 /// The one gate every test that touches the process-global visitor pool holds.
@@ -272,6 +314,25 @@ mod tests {
 
         // And the accessor every caller uses recovers instead of panicking.
         assert_eq!(reusable_id().as_deref(), Some(SEEDED));
+    }
+
+    /// A home page over the scrape ceiling stays the bootstrap failure it was
+    /// before the body reader was shared — the shared reader's own error is
+    /// about a response size, which is not what a caller waiting for an
+    /// anonymous session needs to hear — and nothing else is rewritten.
+    #[test]
+    fn an_oversized_home_page_is_reported_as_a_bootstrap_failure() {
+        match oversized_page_is_a_bootstrap_failure(Error::ResponseTooLarge { size: 1 << 30 }) {
+            Error::Bootstrap(message) => assert_eq!(
+                message,
+                "home page body is too large to scrape visitor data"
+            ),
+            other => panic!("expected Error::Bootstrap, got {other:?}"),
+        }
+        assert!(matches!(
+            oversized_page_is_a_bootstrap_failure(Error::Parse("unrelated".to_owned())),
+            Error::Parse(_)
+        ));
     }
 
     /// L7's regression guard: the regex is compiled once, not once per request.

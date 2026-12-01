@@ -101,29 +101,24 @@ pub fn page(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>) -> bool {
         View::Album(id) => album::height(ui, state, width, id),
     };
     let total_h = content_h + pad_top + pad_bottom;
-    ui.scroll_area_stable(
-        Id::from_str("main-scroll"),
-        l.main,
-        total_h,
-        |ui, content| {
-            let area = Rect::new(
-                content.x + theme.main_padding_h,
-                content.y + pad_top,
-                (content.w - theme.main_padding_h * 2.0).max(0.0),
-                content_h,
-            );
-            match &view {
-                View::Home => {}
-                View::Search => search::view(ui, state, actions, area),
-                View::Liked => liked::view(ui, state, actions, area),
-                View::Settings => settings::view(ui, state, actions, area),
-                View::Playlist(id) => playlist::view(ui, state, actions, area, id),
-                View::Artist(id) => artist::view(ui, state, actions, area, id),
-                View::ArtistSongs(id) => artist::songs_view(ui, state, actions, area, id),
-                View::Album(id) => album::view(ui, state, actions, area, id),
-            }
-        },
-    );
+    ui.scroll_area_stable(main_scroll_id(), l.main, total_h, |ui, content| {
+        let area = Rect::new(
+            content.x + theme.main_padding_h,
+            content.y + pad_top,
+            (content.w - theme.main_padding_h * 2.0).max(0.0),
+            content_h,
+        );
+        match &view {
+            View::Home => {}
+            View::Search => search::view(ui, state, actions, area),
+            View::Liked => liked::view(ui, state, actions, area),
+            View::Settings => settings::view(ui, state, actions, area),
+            View::Playlist(id) => playlist::view(ui, state, actions, area, id),
+            View::Artist(id) => artist::view(ui, state, actions, area, id),
+            View::ArtistSongs(id) => artist::songs_view(ui, state, actions, area, id),
+            View::Album(id) => album::view(ui, state, actions, area, id),
+        }
+    });
     true
 }
 
@@ -331,22 +326,45 @@ pub fn format_subscribers(n: u64) -> String {
     }
     match n {
         1 => "1 subscriber".into(),
-        n if n >= 1_000_000 => format!("{} subscribers", compact(n as f64 / 1e6, "M")),
+        // 999 950 and up round to "1000.0K" at one decimal; that is a million.
+        n if n >= 999_950 => format!("{} subscribers", compact(n as f64 / 1e6, "M")),
         n if n >= 1_000 => format!("{} subscribers", compact(n as f64 / 1e3, "K")),
         n => format!("{n} subscribers"),
     }
 }
 
+/// The scroll container every view except Home draws in (Home has its own).
+/// `App::navigate` resets it when the view changes.
+pub fn main_scroll_id() -> Id {
+    Id::from_str("main-scroll")
+}
+
+/// Whether a card at `rect` is outside the visible band and can be skipped.
+///
+/// The scroll container clips the paint anyway, but laying a card out also
+/// requests its cover: a discography of a few hundred albums used to ask for
+/// every cover on the first frame — more than the texture cache holds, so the
+/// cache evicted and re-fetched them in a loop. Only the cards on screen do any
+/// work now (the same culling Home's grid has always done).
+fn card_is_offscreen(ui: &Ui, rect: Rect) -> bool {
+    let clip = ui.clip_rect().unwrap_or_else(|| ui.viewport());
+    rect.bottom() < clip.top() || rect.y > clip.bottom()
+}
+
 /// Draw an album card grid. Returns the grid height (without the 26 px bottom
 /// margin).
-pub fn album_grid(
+///
+/// Takes anything that borrows as an [`AlbumSummary`], so a caller showing a
+/// filtered subset can pass a slice of references instead of cloning the
+/// summaries (four strings each) every frame.
+pub fn album_grid<A: std::borrow::Borrow<AlbumSummary>>(
     ui: &mut Ui,
-    state: &mut State,
+    state: &State,
     actions: &mut Vec<Action>,
     x: f32,
     y: f32,
     w: f32,
-    albums: &[AlbumSummary],
+    albums: &[A],
 ) -> f32 {
     let theme = ui.theme().clone();
     let (cols, card_w) = cards::grid_metrics(w, theme.card_min_width, theme.card_gap);
@@ -354,6 +372,7 @@ pub fn album_grid(
     let card_h = cards::card_height(cover);
     let mut sub = String::with_capacity(24);
     for (i, album) in albums.iter().enumerate() {
+        let album = album.borrow();
         let row = i / cols.max(1);
         let col = i % cols.max(1);
         let rect = Rect::new(
@@ -362,6 +381,9 @@ pub fn album_grid(
             card_w,
             card_h,
         );
+        if card_is_offscreen(ui, rect) {
+            continue;
+        }
         write_album_subtitle(&mut sub, album);
         let resp = cards::card(
             ui,
@@ -383,7 +405,7 @@ pub fn album_grid(
 /// Draw an artist card grid (round avatar, centred text, subscriber subtitle).
 pub fn artist_grid(
     ui: &mut Ui,
-    state: &mut State,
+    state: &State,
     actions: &mut Vec<Action>,
     x: f32,
     y: f32,
@@ -403,6 +425,9 @@ pub fn artist_grid(
             card_w,
             card_h,
         );
+        if card_is_offscreen(ui, rect) {
+            continue;
+        }
         let sub = artist
             .subscribers
             .map(format_subscribers)
@@ -472,14 +497,14 @@ pub fn centered_meta_y(head_top: f32, head_h: f32, meta_h: f32) -> f32 {
 
 /// Draw a round artist avatar (150 px) with the fallback tile. Returns the y
 /// unchanged; callers position the meta block.
-pub fn artist_avatar(ui: &mut Ui, state: &mut State, x: f32, y: f32, url: &str) {
+pub fn artist_avatar(ui: &mut Ui, state: &State, x: f32, y: f32, url: &str) {
     let rect = Rect::new(x, y, ARTIST_AVATAR, ARTIST_AVATAR);
     let texture = state.request_cover(url);
     cards::cover_tile(ui, rect, texture, ARTIST_AVATAR * 0.5);
 }
 
 /// Draw album art (170 px, radius 8) with the fallback tile.
-pub fn album_art(ui: &mut Ui, state: &mut State, x: f32, y: f32, url: &str) {
+pub fn album_art(ui: &mut Ui, state: &State, x: f32, y: f32, url: &str) {
     let rect = Rect::new(x, y, ALBUM_ART, ALBUM_ART);
     let texture = state.request_cover(url);
     cards::cover_tile(ui, rect, texture, 8.0);
@@ -560,6 +585,13 @@ mod tests {
         assert_eq!(format_subscribers(12_000), "12K subscribers");
         assert_eq!(format_subscribers(1_200_000), "1.2M subscribers");
         assert_eq!(format_subscribers(1_000_000), "1M subscribers");
+        // Just under a million rounds up to a million, never "1000K".
+        assert_eq!(format_subscribers(999_949), "999.9K subscribers");
+        assert_eq!(format_subscribers(999_950), "1M subscribers");
+        assert_eq!(format_subscribers(999_999), "1M subscribers");
+        assert_eq!(crate::state::songs_label(0), "0 songs");
+        assert_eq!(crate::state::songs_label(1), "1 song");
+        assert_eq!(crate::state::songs_label(2), "2 songs");
     }
 
     #[test]
@@ -583,8 +615,13 @@ mod tests {
 
     /// Run one full frame of `pages::page` for `state` and return the paint list.
     fn frame(state: &mut State) -> crate::gfx::paint::PaintList {
+        frame_in(state, Rect::new(0.0, 0.0, 1160.0, 740.0))
+    }
+
+    /// [`frame`] in an explicit viewport (a tall one brings content that is
+    /// below the fold at the reference size into view).
+    fn frame_in(state: &mut State, viewport: Rect) -> crate::gfx::paint::PaintList {
         let mut ui = Ui::new();
-        let viewport = Rect::new(0.0, 0.0, 1160.0, 740.0);
         let input = crate::ui::InputState {
             viewport,
             mouse_pos: (700.0, 407.0),
@@ -674,17 +711,71 @@ mod tests {
 
     #[test]
     fn artist_page_paints_the_album_and_single_grids() {
+        let card_covers = |paint: &crate::gfx::paint::PaintList| {
+            paint
+                .layers
+                .iter()
+                .flat_map(|l| l.prims.iter())
+                .filter(|p| matches!(p, crate::gfx::paint::Prim::Image { rect, .. } if rect.w > 151.0 && rect.w < 170.0))
+                .count()
+        };
+        // The grids sit below the hero and the top songs; a tall viewport
+        // brings them into view. Preview artist page has 3 albums + 1 single →
+        // 4 card covers of ~158 px at content width 767 (the 150 px round
+        // avatar is separate).
         let mut state = state_for("artist");
-        let paint = frame(&mut state);
-        // Preview artist page has 3 albums + 1 single → 4 card covers of
-        // ~158 px at content width 767 (the 150 px round avatar is separate).
-        let covers = paint
-            .layers
-            .iter()
-            .flat_map(|l| l.prims.iter())
-            .filter(|p| matches!(p, crate::gfx::paint::Prim::Image { rect, .. } if rect.w > 151.0 && rect.w < 170.0))
-            .count();
+        let paint = frame_in(&mut state, Rect::new(0.0, 0.0, 1160.0, 2400.0));
+        let covers = card_covers(&paint);
         assert!(covers >= 4, "artist page painted {covers} card covers");
+    }
+
+    /// Cards below the fold do no work: no layout, no paint and — the part that
+    /// matters — no cover request. A large discography used to request every
+    /// cover on its first frame, overflowing the texture cache.
+    #[test]
+    fn grid_cards_outside_the_visible_band_request_no_covers() {
+        let albums: Vec<AlbumSummary> = (0..200)
+            .map(|i| AlbumSummary {
+                id: format!("album-{i}"),
+                name: format!("Album {i}"),
+                cover: format!("https://img.example/album-{i}"),
+                artist: "Artist".into(),
+                artist_id: None,
+                year: None,
+                album_type: "Album".into(),
+            })
+            .collect();
+        let state = crate::preview::preview_state();
+        let _ = state.covers.borrow_mut().take_requests();
+        let mut ui = Ui::new();
+        let viewport = Rect::new(0.0, 0.0, 1160.0, 740.0);
+        let input = crate::ui::InputState {
+            viewport,
+            mouse_in_window: true,
+            time: 1.0,
+            ..Default::default()
+        };
+        ui.begin_frame(input, viewport);
+        let mut actions = Vec::new();
+        let height = album_grid(&mut ui, &state, &mut actions, 0.0, 0.0, 766.0, &albums);
+        let _ = ui.end_frame();
+        assert!(
+            height > viewport.h * 10.0,
+            "the grid is far taller than the view"
+        );
+        let requests = state.covers.borrow_mut().take_requests();
+        let requested = requests
+            .iter()
+            .filter(|url| url.starts_with("https://img.example/album-"))
+            .count();
+        assert!(
+            (1..40).contains(&requested),
+            "only the visible rows request covers, got {requested} of 200"
+        );
+        assert!(
+            requests.contains(&"https://img.example/album-0".to_owned()),
+            "the first row is visible"
+        );
     }
 
     #[test]

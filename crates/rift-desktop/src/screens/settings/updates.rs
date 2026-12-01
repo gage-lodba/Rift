@@ -25,8 +25,12 @@ pub(crate) fn draw_update_status(
         None => {
             let text = if state.preview {
                 "Not checked yet (no backend in preview mode)"
-            } else {
+            } else if state.update_checking {
                 "Checking…"
+            } else {
+                // Launch checks are off, or the last check failed: nothing is
+                // running, so do not claim one is.
+                "Not checked yet"
             };
             ui.text(Rect::new(x, y, width, LINE_13), text, meta_style);
             y + BADGE_H

@@ -98,7 +98,7 @@ pub(super) fn inline_editor_buttons(row: Rect) -> (Rect, Rect) {
 /// via the playlist-editor actions.
 pub(super) fn new_playlist_input(
     ui: &mut Ui,
-    state: &mut State,
+    state: &State,
     actions: &mut Vec<Action>,
     rect: Rect,
 ) {

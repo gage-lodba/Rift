@@ -1,19 +1,20 @@
 //! High-level client: request transport + typed metadata endpoints.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use reqwest::header;
 use rift_types::{AlbumPage, AlbumSummary, ArtistPage, ArtistRef, ArtistSummary, Playlist, Track};
 use serde_json::{json, Value};
+use tracing::debug;
 
 use crate::context::{self, CLIENT_NAME_ID};
 use crate::error::{Error, Result};
 use crate::identity;
 use crate::params::SearchFilter;
 use crate::parse;
-
-const USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0";
+use crate::transport::{self, CONSENT_COOKIE, FIREFOX_USER_AGENT};
+use crate::wait::pause;
 
 /// The largest innertube response body the client will buffer.
 ///
@@ -22,7 +23,7 @@ const USER_AGENT: &str =
 /// its own, and a broken (or hostile) endpoint could otherwise grow a buffer for
 /// as long as it keeps sending. Innertube JSON is read whole by design — the
 /// parsers walk a complete [`serde_json::Value`] — so "do not buffer it at all"
-/// is not an option here; bounding the buffer is.
+/// is not an option here; bounding the buffer is (`transport::read_body`).
 ///
 /// Tests shrink the constant: the streaming bound can only be exercised
 /// end-to-end if a response is allowed to exceed it, and moving tens of
@@ -33,90 +34,6 @@ const USER_AGENT: &str =
 const MAX_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
 #[cfg(test)]
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024;
-
-/// Longest excerpt of a non-JSON error body copied into an error message.
-const MAX_ERROR_EXCERPT_CHARS: usize = 200;
-
-/// Longest server-provided `error.message` copied into [`Error::Api`].
-///
-/// Innertube error messages are a sentence or two; a broken or hostile endpoint
-/// must not be able to put an arbitrarily large string (or embedded newlines)
-/// into a user-facing error. The cap is deliberately larger than a normal
-/// message so the actionable part survives.
-const MAX_API_MESSAGE_CHARS: usize = 300;
-
-/// Read a response body, refusing to buffer more than [`MAX_RESPONSE_BYTES`].
-///
-/// The ceiling is enforced by counting the bytes actually received, not by
-/// trusting `Content-Length`: a chunked or automatically decompressed response
-/// has no declared length (`Response::content_length` returns `None` for it),
-/// and the request timeout bounds how *long* a slow server may trickle, not how
-/// much it can make the client buffer. Callers still reject an oversized
-/// declared length before calling this, so that case never starts reading.
-async fn read_body(mut resp: reqwest::Response) -> Result<Vec<u8>> {
-    let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
-        let received = body.len() as u64 + chunk.len() as u64;
-        if received > MAX_RESPONSE_BYTES {
-            return Err(Error::ResponseTooLarge { size: received });
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
-}
-
-/// The server-provided `error.message` from a parsed error body, if any.
-fn api_message(parsed: &Value) -> String {
-    parsed
-        .get("error")
-        .and_then(|error| error.get("message"))
-        .and_then(Value::as_str)
-        .map(|message| single_line_excerpt(message, MAX_API_MESSAGE_CHARS))
-        .unwrap_or_default()
-}
-
-/// A short, single-line excerpt of a non-JSON response body, for an error
-/// message.
-fn body_excerpt(body: &[u8]) -> String {
-    single_line_excerpt(&String::from_utf8_lossy(body), MAX_ERROR_EXCERPT_CHARS)
-}
-
-/// Collapse whitespace and truncate `text` to `max` characters.
-///
-/// One pass over `chars()` with a `pending_space` flag: no `Vec<&str>` of the
-/// whole body (which would transiently allocate ~250 MB for a 32 MiB body) and
-/// no intermediate flattened `String` either. Output is bounded at
-/// `max + 1` chars (the extra is the ellipsis), and the walk stops as soon as
-/// the bound is reached, so a huge repetitive body costs almost nothing.
-fn single_line_excerpt(text: &str, max: usize) -> String {
-    let mut excerpt = String::with_capacity(max.saturating_add(1).min(text.len()));
-    let mut count = 0usize;
-    let mut pending_space = false;
-    for ch in text.chars() {
-        if ch.is_whitespace() {
-            if count > 0 {
-                pending_space = true;
-            }
-            continue;
-        }
-        if pending_space {
-            if count == max {
-                excerpt.push('…');
-                return excerpt;
-            }
-            excerpt.push(' ');
-            count += 1;
-            pending_space = false;
-        }
-        if count == max {
-            excerpt.push('…');
-            return excerpt;
-        }
-        excerpt.push(ch);
-        count += 1;
-    }
-    excerpt
-}
 
 /// A `YouTube` Music innertube client.
 ///
@@ -144,7 +61,7 @@ impl Client {
     /// request is made here, so there is no network error to report yet.
     pub fn new() -> Result<Self> {
         let http = reqwest::Client::builder()
-            .user_agent(USER_AGENT)
+            .user_agent(FIREFOX_USER_AGENT)
             .gzip(true)
             .brotli(true)
             // reqwest's default is no timeout at all, which turns a half-open
@@ -253,7 +170,9 @@ impl Client {
     ///
     /// `playlist_id` is a bare playlist id (`PL…`, `OLAK5uy_…`); a leading `VL`
     /// browse prefix is accepted and stripped, so callers that copied a browse
-    /// id are not silently broken by a double prefix.
+    /// id are not silently broken by a double prefix. The returned
+    /// [`Playlist::id`] is that bare `YouTube` id — not a library id; the two
+    /// meanings of the field are spelled out on the type.
     ///
     /// # Errors
     ///
@@ -262,8 +181,11 @@ impl Client {
     /// anonymous visitor identity can be established, [`Error::ResponseTooLarge`]
     /// for an oversized response, and [`Error::Parse`] when a page body is not
     /// JSON. A failure on the first page or on any continuation request fails the
-    /// whole call; only the `limit` and uninterrupted-token bounds return partial
-    /// results.
+    /// whole call — after the one retry every request gets for a transient
+    /// failure, so a single dropped connection or 5xx on page seven does not
+    /// throw away pages one to six. Only the `limit` and uninterrupted-token
+    /// bounds return partial results: a silently shortened playlist is worse
+    /// than an error the user can retry.
     pub async fn playlist(&self, playlist_id: &str, limit: usize) -> Result<Playlist> {
         // Callers normally pass a bare id (the artist page strips the prefix
         // itself), but a pasted browse id can carry it; the request needs
@@ -294,9 +216,7 @@ impl Client {
                 break;
             }
             requests_left -= 1;
-            let next = self
-                .post("browse", json!({ "continuation": token }))
-                .await?;
+            let next = self.browse_continuation_raw(&token).await?;
             let page = parse::playlist_page(&next);
             // A page whose rows were all filtered out is explained, not empty:
             // keep following its token, budget permitting.
@@ -363,6 +283,13 @@ impl Client {
         self.post("browse", json!({ "browseId": browse_id })).await
     }
 
+    /// The raw, unparsed `/browse` response for a continuation token
+    /// (debugging/tests, and the page walk in [`Client::playlist`]).
+    #[doc(hidden)]
+    pub async fn browse_continuation_raw(&self, token: &str) -> Result<Value> {
+        self.post("browse", json!({ "continuation": token })).await
+    }
+
     /// The raw, unparsed `/next` response for a video id (debugging/tests).
     #[doc(hidden)]
     pub async fn next_raw(&self, video_id: &str) -> Result<Value> {
@@ -380,11 +307,55 @@ impl Client {
 
     /// POST to an innertube endpoint, merging the session context into the body.
     ///
-    /// Makes at most two attempts. A 403 is the visitor-data rejection the retry
-    /// exists for: the rejected id is evicted from the identity pool and the
-    /// request is retried once with the id the pool then hands out. Every other
-    /// status is final, so the retry is bounded by construction (one rotation,
-    /// not a loop).
+    /// One request, plus at most one repeat for each of two unrelated reasons,
+    /// so three requests at the very most and never a loop:
+    ///
+    /// * **A 403** is the visitor-data rejection: the rejected id is evicted
+    ///   from the identity pool and the request goes out once more with the id
+    ///   the pool then hands out. A second 403 gives up.
+    /// * **A transient failure** ([`is_transient`]: the transport failed, or the
+    ///   server answered 429 or 5xx) is repeated once after
+    ///   [`TRANSIENT_RETRY_DELAY`]. These requests are reads, so repeating one
+    ///   is safe. If the repeat fails that way too, the caller gets the *first*
+    ///   failure: it is the one an un-retried request would have reported, and
+    ///   the retry is not the caller's concern.
+    ///
+    /// Every other outcome is final. The two budgets are separate on purpose: a
+    /// reset connection must not cost the request its visitor rotation, and a
+    /// rejected visitor must not cost it its retry.
+    async fn post(&self, endpoint: &str, extra: Value) -> Result<Value> {
+        let mut rotated = false;
+        // The failure the one transient retry was spent on.
+        let mut retried: Option<Error> = None;
+        loop {
+            let error = match self.attempt(endpoint, &extra).await {
+                Ok(Attempt::Answered(parsed)) => return Ok(parsed),
+                Ok(Attempt::VisitorRejected) => {
+                    if rotated {
+                        return Err(Error::Api {
+                            status: 403,
+                            message: "forbidden after rotating visitor data".to_owned(),
+                        });
+                    }
+                    rotated = true;
+                    continue;
+                }
+                Err(error) => error,
+            };
+            if !is_transient(&error) {
+                return Err(error);
+            }
+            if let Some(original) = retried.take() {
+                return Err(original);
+            }
+            debug!(endpoint, %error, "transient innertube failure; retrying once");
+            retried = Some(error);
+            pause(TRANSIENT_RETRY_DELAY).await;
+        }
+    }
+
+    /// Send the request once and classify the answer; [`Client::post`] decides
+    /// what happens next.
     ///
     /// The 403 is handled before the body is parsed: `YouTube` has answered a
     /// flagged visitor with an HTML block page as well as JSON, and "the body is
@@ -392,78 +363,121 @@ impl Client {
     /// same reason a non-JSON body on any other non-success status is reported as
     /// [`Error::Api`] with a short excerpt, not as a parse failure — the status is
     /// what the caller can act on.
-    async fn post(&self, endpoint: &str, extra: Value) -> Result<Value> {
-        let mut rotated = false;
-        loop {
-            let version = context::client_version(&self.inner.http, USER_AGENT).await;
-            let vdata = identity::visitor_data(&self.inner.http, USER_AGENT).await?;
-            let mut body = extra.clone();
-            if let Some(obj) = body.as_object_mut() {
-                obj.insert(
-                    "context".to_owned(),
-                    context::context_object(&vdata, &version),
-                );
-            }
-
-            let base = context::home();
-            let resp = self
-                .inner
-                .http
-                .post(format!("{base}/youtubei/v1/{endpoint}?prettyPrint=false"))
-                .header(header::CONTENT_TYPE, "application/json")
-                .header("X-YouTube-Client-Name", CLIENT_NAME_ID)
-                .header("X-YouTube-Client-Version", &version)
-                .header("X-Goog-EOM-Visitor-Id", &vdata)
-                .header(header::ORIGIN, base)
-                .header(header::REFERER, base)
-                .header(header::COOKIE, identity::CONSENT_COOKIE)
-                .json(&body)
-                .send()
-                .await?;
-
-            let status = resp.status();
-            if status == reqwest::StatusCode::FORBIDDEN {
-                // Evict exactly the id this response rejected. If the retried
-                // request is rejected too, evict that one as well and give up:
-                // one rotation is the whole retry budget.
-                identity::ban(&vdata);
-                if rotated {
-                    return Err(Error::Api {
-                        status: 403,
-                        message: "forbidden after rotating visitor data".to_owned(),
-                    });
-                }
-                rotated = true;
-                continue;
-            }
-
-            // Reject an oversized *declared* body before reading anything. The
-            // actual received bytes are still counted while streaming, because
-            // a chunked or decompressed response declares no length at all.
-            if let Some(declared) = resp.content_length() {
-                if declared > MAX_RESPONSE_BYTES {
-                    return Err(Error::ResponseTooLarge { size: declared });
-                }
-            }
-            let raw = read_body(resp).await?;
-
-            if !status.is_success() {
-                let message = serde_json::from_slice::<Value>(&raw)
-                    .ok()
-                    .map(|parsed| api_message(&parsed))
-                    .filter(|message| !message.is_empty())
-                    .unwrap_or_else(|| body_excerpt(&raw));
-                return Err(Error::Api {
-                    status: status.as_u16(),
-                    message,
-                });
-            }
-
-            let parsed: Value = serde_json::from_slice(&raw)
-                .map_err(|e| Error::Parse(format!("response was not JSON: {e}")))?;
-            return Ok(parsed);
+    async fn attempt(&self, endpoint: &str, extra: &Value) -> Result<Attempt> {
+        let version = context::client_version(&self.inner.http, FIREFOX_USER_AGENT).await;
+        let vdata = identity::visitor_data(&self.inner.http, FIREFOX_USER_AGENT).await?;
+        let mut body = extra.clone();
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert(
+                "context".to_owned(),
+                context::context_object(&vdata, &version),
+            );
         }
+
+        let base = context::home();
+        let resp = self
+            .inner
+            .http
+            .post(format!("{base}/youtubei/v1/{endpoint}?prettyPrint=false"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("X-YouTube-Client-Name", CLIENT_NAME_ID)
+            .header("X-YouTube-Client-Version", &version)
+            .header("X-Goog-EOM-Visitor-Id", &vdata)
+            .header(header::ORIGIN, base)
+            .header(header::REFERER, base)
+            .header(header::COOKIE, CONSENT_COOKIE)
+            .json(&body)
+            .send()
+            .await?;
+
+        let status = resp.status();
+        if status == reqwest::StatusCode::FORBIDDEN {
+            // Evict exactly the id this response rejected. If the request that
+            // follows is rejected too, that id is evicted as well before
+            // `post` gives up: one rotation is the whole budget.
+            identity::ban(&vdata);
+            return Ok(Attempt::VisitorRejected);
+        }
+
+        // Bounded both ways: an oversized *declared* body is refused before
+        // anything is read, and the received bytes are counted while
+        // streaming, because a chunked or decompressed response declares no
+        // length at all.
+        let raw = transport::read_body(resp, MAX_RESPONSE_BYTES).await?;
+
+        if !status.is_success() {
+            return Err(transport::api_error(status, &raw));
+        }
+
+        let parsed: Value = serde_json::from_slice(&raw)
+            .map_err(|e| Error::Parse(format!("response was not JSON: {e}")))?;
+        Ok(Attempt::Answered(parsed))
     }
+}
+
+/// What one request produced, before [`Client::post`]'s retry rules apply.
+enum Attempt {
+    /// A success status with a JSON body.
+    Answered(Value),
+    /// HTTP 403: the visitor id the request carried was rejected, and has
+    /// already been evicted from the pool.
+    VisitorRejected,
+}
+
+/// How long [`Client::post`] waits before repeating a transiently failed
+/// request.
+///
+/// Fixed, short and used once per call. It is long enough for a dropped
+/// connection to be replaced or a momentarily failing backend to come back, and
+/// short enough to disappear into a round trip the user is already waiting on;
+/// anything a longer or growing back-off could rescue is better reported than
+/// waited for behind a spinner. Tests shrink it — only the constant is
+/// substituted under `cfg(test)`, as with [`MAX_RESPONSE_BYTES`] — so the retry
+/// paths run at loopback speed.
+#[cfg(not(test))]
+const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(400);
+#[cfg(test)]
+const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(5);
+
+/// Whether sending the same request again could plausibly go differently.
+///
+/// * [`Error::Http`]: the request or its body never arrived intact — a reset or
+///   refused connection, an HTTP/2 stream error, a truncated body. The
+///   exceptions are a request that could not be built or was redirected in
+///   circles, which will fail identically; a status the home-page scrape
+///   reported, which is judged like any other status; and a **timeout**. A
+///   request that timed out has already used the whole wait the client allows
+///   (5 s to connect, 30 s in total), and whoever asked is looking at a
+///   spinner: a second attempt against a host that is not answering would
+///   double that wait for a small chance of a different answer. The failures
+///   worth one repeat are the ones that fail *fast*.
+/// * [`Error::Api`]: 429 and 5xx are the server saying "not now". Every other
+///   4xx is its verdict on the request itself. (A 403 from innertube is not an
+///   error at this point at all: it is the visitor rotation's, and only its
+///   give-up is reported.)
+/// * [`Error::Bootstrap`]: no visitor id could be established. That is what a
+///   caller sharing someone else's failed home-page fetch is handed (see
+///   `identity::visitor_data`), so it has to be repeatable for those callers to
+///   get the second chance the one that fetched does.
+///
+/// An oversized or non-JSON answer is not transient: the server sent it on
+/// purpose and will send it again.
+fn is_transient(error: &Error) -> bool {
+    match error {
+        Error::Http(error) => match error.status() {
+            Some(status) => is_transient_status(status.as_u16()),
+            None => !(error.is_builder() || error.is_redirect() || error.is_timeout()),
+        },
+        Error::Api { status, .. } => is_transient_status(*status),
+        Error::Bootstrap(_) => true,
+        _ => false,
+    }
+}
+
+/// 429 (rate limited) and the 5xx range: failures of the moment, not of the
+/// request.
+fn is_transient_status(status: u16) -> bool {
+    status == 429 || (500..=599).contains(&status)
 }
 
 /// `client.rs` transport tests, against a real HTTP server on loopback.
@@ -501,10 +515,13 @@ mod tests {
     /// The visitor the fake home page hands out, which the client caches after
     /// fetching it. Tests that do not seed the pool get this one.
     const HOME_VISITOR: &str = "visitor-from-home-cookie";
-    /// Queries that make the fake search endpoint answer with a fixed status,
-    /// so "only a 403 is retried" and "a permanent 403 gives up" are testable
-    /// without depending on the seeded visitor.
+    /// Queries that make the fake search endpoint answer with a fixed status on
+    /// every request, so "a failure that never clears is retried exactly once"
+    /// and "a permanent 403 gives up" are testable without depending on the
+    /// seeded visitor.
     const ALWAYS_429: &str = "__always_429__";
+    /// A client error that is the server's verdict on the request itself.
+    const ALWAYS_400: &str = "__always_400__";
     const ALWAYS_403: &str = "__always_403__";
     /// A 403 whose body is an HTML block page rather than the usual JSON error
     /// object: the rotation retry must not depend on the body being JSON.
@@ -568,6 +585,10 @@ mod tests {
         /// `Content-Length`. A chunked response has no declared length, which is
         /// what makes the client's streaming byte count the only bound.
         chunked: bool,
+        /// Close the connection without answering at all: what a reset or a
+        /// dropped connection looks like to the client, which is a transport
+        /// error rather than any status.
+        hang_up: bool,
     }
 
     impl Response {
@@ -578,6 +599,7 @@ mod tests {
                 body: body.to_string(),
                 declared_length: None,
                 chunked: false,
+                hang_up: false,
             }
         }
         fn error(status: u16) -> Self {
@@ -587,6 +609,7 @@ mod tests {
                 body: json!({ "error": { "message": "rejected by the test server" } }).to_string(),
                 declared_length: None,
                 chunked: false,
+                hang_up: false,
             }
         }
         /// A non-JSON body with an explicit status, as an HTML block page or
@@ -598,6 +621,7 @@ mod tests {
                 body: body.into(),
                 declared_length: None,
                 chunked: false,
+                hang_up: false,
             }
         }
         /// A chunked body: the client cannot learn its size from the headers.
@@ -608,6 +632,14 @@ mod tests {
                 body: body.into(),
                 declared_length: None,
                 chunked: true,
+                hang_up: false,
+            }
+        }
+        /// No response: the connection is closed as soon as the request is read.
+        fn hang_up() -> Self {
+            Self {
+                hang_up: true,
+                ..Self::text(0, "")
             }
         }
         /// A body that *declares* a length different from what it sends.
@@ -618,6 +650,7 @@ mod tests {
                 body: body.into(),
                 declared_length: Some(declared),
                 chunked: false,
+                hang_up: false,
             }
         }
     }
@@ -674,7 +707,8 @@ mod tests {
             .collect()
     }
 
-    /// Read one request, write one response. Always answers, so a test cannot
+    /// Read one request, write one response. Always answers — or, when the
+    /// route asks for exactly that, closes the connection — so a test cannot
     /// hang waiting on a connection that was never replied to.
     fn serve(
         mut stream: TcpStream,
@@ -735,8 +769,14 @@ mod tests {
                     .to_string(),
                 declared_length: None,
                 chunked: false,
+                hang_up: false,
             },
         };
+        if response.hang_up {
+            // Dropping the stream closes it with nothing written: the client
+            // sees its request end without a response.
+            return Ok(());
+        }
 
         let reason = match response.status {
             200 => "OK",
@@ -788,6 +828,25 @@ mod tests {
     /// shared server behaves exactly as it always did.
     static HOME_SCRAPE_FAILURES: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
+
+    /// Home-page requests that arrived without the consent cookie. Both scrapes
+    /// of that page (visitor data and client version) must send it, so this
+    /// stays zero for the whole test process.
+    static HOME_WITHOUT_CONSENT: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    /// Home-page requests that should get no answer at all: the connection is
+    /// closed, which is the transport failure either scrape can meet at a cold
+    /// start. Decremented as it is spent; zero for every other test.
+    static HOME_HANG_UPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// The home-page requests the fake server has seen so far.
+    fn home_requests(fake: &FakeYt) -> usize {
+        logged(&fake.requests)
+            .iter()
+            .filter(|r| r.method == "GET" && r.path == "/")
+            .count()
+    }
 
     fn home_html() -> String {
         format!(
@@ -843,6 +902,65 @@ mod tests {
         row
     }
 
+    /// How many requests have been counted under `key` before this one.
+    ///
+    /// The planned-failure routes are keyed by a query or token unique to the
+    /// call that uses it, so a count is one test's own however the tests are
+    /// scheduled, and survives a re-run in the same process.
+    fn times_served(key: &str) -> usize {
+        static SERVED: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+        let mut served = SERVED
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = served.entry(key.to_owned()).or_insert(0);
+        *count += 1;
+        *count - 1
+    }
+
+    /// A search query whose first requests are answered according to `plan`,
+    /// one comma-separated step per request, and normally after that.
+    ///
+    /// A step is a status to fail with, `hangup` to close the connection
+    /// without answering, or `ok` to let that request through to the usual
+    /// handling (which is how a visitor rejection is put *before* a planned
+    /// failure). A trailing `*` repeats the last step for good: a failure that
+    /// never clears. "Fails, then works" is the shape of every transient
+    /// failure, and what the retry has to be tested against.
+    fn planned_query(plan: &str) -> String {
+        format!("{PLAN_PREFIX}{plan}:{}", tx())
+    }
+
+    /// Marks a [`planned_query`].
+    const PLAN_PREFIX: &str = "__plan:";
+
+    /// The failure a [`planned_query`] has planned for this request, if any.
+    fn planned_failure(query: &str) -> Option<Response> {
+        let steps: Vec<&str> = query
+            .strip_prefix(PLAN_PREFIX)?
+            .split(':')
+            .next()?
+            .split(',')
+            .collect();
+        let step = match steps.get(times_served(query)) {
+            Some(step) => step.trim_end_matches('*'),
+            None => steps.last()?.strip_suffix('*')?,
+        };
+        match step {
+            "ok" => None,
+            "hangup" => Some(Response::hang_up()),
+            status => Some(Response::error(status.parse().ok()?)),
+        }
+    }
+
+    /// The search requests the fake server has seen for `query`.
+    fn searches_for(fake: &FakeYt, query: &str) -> Vec<Request> {
+        logged(&fake.requests)
+            .into_iter()
+            .filter(|r| r.endpoint() == "search" && r.query() == query)
+            .collect()
+    }
+
     /// Requests the "stuck" route has served for its own token.
     static STUCK_SERVED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -876,6 +994,52 @@ mod tests {
             "contents": { "twoColumnBrowseResultsRenderer": { "tabs": [{ "tabRenderer": {
                 "content": { "sectionListRenderer": section } } }] } }
         })
+    }
+
+    /// The element a list of rows ends with while more remain, as recorded live
+    /// on 2026-11-27 (see `parse::continuation_item_token`).
+    fn continuation_element(token: &str) -> Value {
+        json!({ "continuationItemRenderer": {
+            "continuationEndpoint": { "continuationCommand": {
+                "request": "CONTINUATION_REQUEST_TYPE_BROWSE",
+                "token": token
+            } },
+            "trigger": "CONTINUATION_TRIGGER_ON_ITEM_PRESCAN_VISIBLE"
+        } })
+    }
+
+    /// A long playlist's first page in the recorded layout: the shelf lists its
+    /// rows and then the element carrying the next-rows token, and the section
+    /// list offers a token of its own that does *not* load more tracks.
+    fn shelf_paginated_first_page(tx: &str) -> Value {
+        json!({ "contents": { "twoColumnBrowseResultsRenderer": {
+            "secondaryContents": { "sectionListRenderer": {
+                "contents": [{ "musicPlaylistShelfRenderer": { "contents": [
+                    track_row(&format!("h{tx}-1"), "Track 1", "A"),
+                    track_row(&format!("h{tx}-2"), "Track 2", "A"),
+                    continuation_element(&format!("{tx}:shelf-2")),
+                ] } }],
+                "continuations": [{ "nextContinuationData": {
+                    "continuation": format!("{tx}:section-list")
+                } }]
+            } },
+            "tabs": [{ "tabRenderer": { "content": { "sectionListRenderer": { "contents": [{
+                "musicResponsiveHeaderRenderer": {
+                    "title": { "runs": [{ "text": "Shelf Pagination" }] } }
+            }] } } } }]
+        } } })
+    }
+
+    /// The response to a shelf token: no header and no `contents`, only the
+    /// rows to append and — while more remain — the next token after them.
+    fn appended_page(rows: Vec<Value>, next: Option<&str>) -> Value {
+        let mut items = rows;
+        if let Some(token) = next {
+            items.push(continuation_element(token));
+        }
+        json!({ "onResponseReceivedActions": [{
+            "appendContinuationItemsAction": { "continuationItems": items }
+        }] })
     }
 
     /// A per-call id, so each `playlist` invocation gets its own story. Cargo
@@ -923,7 +1087,20 @@ mod tests {
 
             routes.insert(
                 "/".to_owned(),
-                Box::new(|_: &Request| {
+                Box::new(|request: &Request| {
+                    if !request.header("cookie").contains("SOCS=") {
+                        HOME_WITHOUT_CONSENT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if HOME_HANG_UPS
+                        .fetch_update(
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::SeqCst,
+                            |left| left.checked_sub(1),
+                        )
+                        .is_ok()
+                    {
+                        return Response::hang_up();
+                    }
                     // A planned failure answers a page with no version in it, so
                     // the scrape returns nothing. Every other test leaves the
                     // counter at zero and gets the versioned page.
@@ -949,34 +1126,49 @@ mod tests {
                         },
                         declared_length: None,
                         chunked: false,
+                        hang_up: false,
                     }
                 }),
             );
 
             routes.insert(
                 "/youtubei/v1/search".to_owned(),
-                Box::new(|req: &Request| match req.query() {
-                    ALWAYS_429 => Response::error(429),
-                    ALWAYS_403 => Response::error(403),
-                    ALWAYS_403_HTML => Response::text(403, "<html><body>Forbidden</body></html>"),
-                    ALWAYS_500_HTML => Response::text(500, "upstream failed: please retry later"),
-                    DECLARED_TOO_LARGE => {
-                        Response::declared_length("{}", MAX_RESPONSE_BYTES + 1)
+                Box::new(|req: &Request| {
+                    // Checked before the visitor: a planned failure is about
+                    // the request, whichever id it carries.
+                    if let Some(failure) = planned_failure(req.query()) {
+                        return failure;
                     }
-                    CHUNKED_TOO_LARGE => Response::chunked(
-                        "x".repeat(usize::try_from(MAX_RESPONSE_BYTES).map_or(0, |cap| cap * 3)),
-                    ),
-                    _ if req.header("x-goog-eom-visitor-id") == REJECTED_VISITOR => {
-                        Response::error(403)
+                    match req.query() {
+                        ALWAYS_429 => Response::error(429),
+                        ALWAYS_400 => Response::error(400),
+                        ALWAYS_403 => Response::error(403),
+                        ALWAYS_403_HTML => {
+                            Response::text(403, "<html><body>Forbidden</body></html>")
+                        }
+                        ALWAYS_500_HTML => {
+                            Response::text(500, "upstream failed: please retry later")
+                        }
+                        DECLARED_TOO_LARGE => {
+                            Response::declared_length("{}", MAX_RESPONSE_BYTES + 1)
+                        }
+                        CHUNKED_TOO_LARGE => Response::chunked(
+                            "x".repeat(
+                                usize::try_from(MAX_RESPONSE_BYTES).map_or(0, |cap| cap * 3),
+                            ),
+                        ),
+                        _ if req.header("x-goog-eom-visitor-id") == REJECTED_VISITOR => {
+                            Response::error(403)
+                        }
+                        _ => Response::json(json!({
+                            "contents": { "tabbedSearchResultsRenderer": { "tabs": [{ "tabRenderer": {
+                                "content": { "sectionListRenderer": { "contents": [{
+                                    "itemSectionRenderer": { "contents": [
+                                        track_row("s1", "Blinding Lights", "The Weeknd")
+                                    ] }
+                                }] } } } }] } }
+                        })),
                     }
-                    _ => Response::json(json!({
-                        "contents": { "tabbedSearchResultsRenderer": { "tabs": [{ "tabRenderer": {
-                            "content": { "sectionListRenderer": { "contents": [{
-                                "itemSectionRenderer": { "contents": [
-                                    track_row("s1", "Blinding Lights", "The Weeknd")
-                                ] }
-                            }] } } } }] } }
-                    })),
                 }),
             );
 
@@ -1126,6 +1318,68 @@ mod tests {
                             vec![track_row("s-late", "Second", "A")],
                             Some("same-token"),
                         ));
+                    }
+                    // A long playlist in the layout recorded live: the shelf's own
+                    // token leads through two appended pages to the end, while
+                    // the section list's token leads to the response with no
+                    // rows that the real one answers with. A walk that follows
+                    // the wrong token therefore stops at two tracks, and
+                    // `playlist_follows_the_shelf_continuation_through_appended_pages`
+                    // sees both the missing tracks and the request.
+                    if let Some(tx) = id
+                        .strip_prefix("VL")
+                        .unwrap_or(id)
+                        .strip_prefix("PLtest_shelf_")
+                    {
+                        return Response::json(shelf_paginated_first_page(tx));
+                    }
+                    if let Some(tx) = token.strip_suffix(":shelf-2") {
+                        return Response::json(appended_page(
+                            vec![
+                                track_row(&format!("h{tx}-3"), "Track 3", "A"),
+                                track_row(&format!("h{tx}-4"), "Track 4", "A"),
+                            ],
+                            Some(&format!("{tx}:shelf-3")),
+                        ));
+                    }
+                    if let Some(tx) = token.strip_suffix(":shelf-3") {
+                        return Response::json(appended_page(
+                            vec![track_row(&format!("h{tx}-5"), "Track 5", "A")],
+                            None,
+                        ));
+                    }
+                    if token.ends_with(":section-list") {
+                        return Response::json(json!({ "trackingParams": "x" }));
+                    }
+                    // A playlist whose second page fails once — with a 500, or
+                    // by the connection being dropped — and then answers. The
+                    // failure is counted per token, so it belongs to the call
+                    // that follows that token.
+                    for (kind, failure) in [("flaky500", "500"), ("flakyhangup", "hangup")] {
+                        if let Some(tx) = id
+                            .strip_prefix("VL")
+                            .unwrap_or(id)
+                            .strip_prefix(&format!("PLtest_{kind}_"))
+                        {
+                            return Response::json(playlist_page(
+                                "Flaky",
+                                vec![track_row(&format!("k{tx}-1"), "First", "A")],
+                                Some(&format!("{tx}:{kind}-2")),
+                            ));
+                        }
+                        if let Some(tx) = token.strip_suffix(&format!(":{kind}-2")) {
+                            if times_served(token) == 0 {
+                                return match failure {
+                                    "hangup" => Response::hang_up(),
+                                    _ => Response::error(500),
+                                };
+                            }
+                            return Response::json(playlist_page(
+                                "Flaky",
+                                vec![track_row(&format!("k{tx}-2"), "Second", "A")],
+                                None,
+                            ));
+                        }
                     }
                     // `playlist()` requests `VL<id>`, so the prefix is stripped
                     // before matching.
@@ -1320,8 +1574,14 @@ mod tests {
         );
     }
 
+    /// A failure that never clears is repeated exactly once, and the caller is
+    /// told what it would have been told without the retry.
+    ///
+    /// This was `only_a_403_is_retried`, which pinned one attempt for a 429. A
+    /// 429 is the server saying "not now", so it now gets the one transient
+    /// retry — and the bound is the point: two requests, never a loop.
     #[tokio::test]
-    async fn only_a_403_is_retried() {
+    async fn a_persistent_429_is_retried_once_and_then_reported() {
         let _gate = visitor_gate().await;
         let fake = server();
         let c = client();
@@ -1335,11 +1595,256 @@ mod tests {
             other => panic!("expected Error::Api, got {other:?}"),
         }
 
-        let attempts = logged(&fake.requests)
-            .iter()
-            .filter(|r| r.endpoint() == "search" && r.query() == ALWAYS_429)
-            .count();
-        assert_eq!(attempts, 1, "only a 403 is retried");
+        assert_eq!(
+            searches_for(fake, ALWAYS_429).len(),
+            2,
+            "one retry is the whole budget"
+        );
+    }
+
+    /// A 4xx other than 429 is the server's verdict on the request itself:
+    /// sending it again would only fetch the same answer.
+    #[tokio::test]
+    async fn a_client_error_other_than_429_is_not_retried() {
+        let _gate = visitor_gate().await;
+        let fake = server();
+        let c = client();
+
+        let err = c
+            .search_tracks(ALWAYS_400)
+            .await
+            .expect_err("a 400 must fail");
+        match err {
+            Error::Api { status, .. } => assert_eq!(status, 400),
+            other => panic!("expected Error::Api, got {other:?}"),
+        }
+
+        assert_eq!(searches_for(fake, ALWAYS_400).len(), 1);
+    }
+
+    /// B11: a failure of the moment is not the answer.
+    ///
+    /// One 5xx or 429 used to fail the whole command, although the same request
+    /// a moment later is answered. Each status here fails once and then clears:
+    /// the data comes back, and it took exactly two requests.
+    #[tokio::test]
+    async fn a_transient_status_is_retried_and_the_data_returned() {
+        let _gate = visitor_gate().await;
+        let fake = server();
+        let c = client();
+
+        for status in ["500", "502", "503", "429"] {
+            let query = planned_query(status);
+            let tracks = c
+                .search_tracks(&query)
+                .await
+                .unwrap_or_else(|e| panic!("a single {status} must be retried: {e}"));
+            assert_eq!(tracks.len(), 1, "after a {status}");
+            assert_eq!(
+                searches_for(fake, &query).len(),
+                2,
+                "the failed request and its one retry, after a {status}"
+            );
+        }
+    }
+
+    /// The same for a transport failure: the connection is closed without an
+    /// answer, as a reset or a reaped keep-alive connection looks from here.
+    #[tokio::test]
+    async fn a_dropped_connection_is_retried_and_the_data_returned() {
+        let _gate = visitor_gate().await;
+        let fake = server();
+        let c = client();
+
+        let query = planned_query("hangup");
+        let tracks = c
+            .search_tracks(&query)
+            .await
+            .expect("one dropped connection must be retried");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(searches_for(fake, &query).len(), 2);
+    }
+
+    /// A request that timed out is not repeated. It has already used the whole
+    /// wait the client allows, in front of a user looking at a spinner; the
+    /// failures worth one repeat are the ones that fail fast (a reset, a
+    /// refused connection, a 5xx).
+    #[tokio::test]
+    async fn a_timed_out_request_is_not_transient() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let addr = listener.local_addr().expect("the bound address");
+        // Accept the connection and hold it open without ever answering.
+        let hold = std::thread::spawn(move || {
+            let connection = listener.accept();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            drop(connection);
+        });
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(100))
+            .build()
+            .expect("build a client");
+        let error = http
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .expect_err("the server never answers");
+        assert!(error.is_timeout(), "expected a timeout, got {error:?}");
+        assert!(
+            !super::is_transient(&Error::Http(error)),
+            "a timeout must not be retried"
+        );
+        hold.join().expect("the holding thread");
+    }
+
+    /// A transport failure that never clears: two requests, then the error.
+    #[tokio::test]
+    async fn a_persistent_transport_failure_is_retried_once_and_then_reported() {
+        let _gate = visitor_gate().await;
+        let fake = server();
+        let c = client();
+
+        let query = planned_query("hangup*");
+        let err = c
+            .search_tracks(&query)
+            .await
+            .expect_err("a connection that is always dropped must fail");
+        assert!(
+            matches!(err, Error::Http(_)),
+            "a transport failure stays a transport failure: {err:?}"
+        );
+        assert_eq!(
+            searches_for(fake, &query).len(),
+            2,
+            "one retry is the whole budget"
+        );
+    }
+
+    /// When the retry fails too, the caller gets the *first* failure — the one
+    /// a request without a retry would have reported — not whatever the retry
+    /// happened to end on.
+    #[tokio::test]
+    async fn a_failed_retry_reports_the_original_error() {
+        let _gate = visitor_gate().await;
+        let fake = server();
+        let c = client();
+
+        // Dropped connection first, then a 503 for the retry.
+        let query = planned_query("hangup,503");
+        let err = c.search_tracks(&query).await.expect_err("both fail");
+        assert!(
+            matches!(err, Error::Http(_)),
+            "expected the first failure (the dropped connection), got {err:?}"
+        );
+
+        // And the other way round.
+        let query = planned_query("503,hangup");
+        let err = c.search_tracks(&query).await.expect_err("both fail");
+        match err {
+            Error::Api { status, .. } => assert_eq!(status, 503),
+            other => panic!("expected the first failure (the 503), got {other:?}"),
+        }
+        assert_eq!(searches_for(fake, &query).len(), 2);
+    }
+
+    /// The transient retry and the visitor rotation are separate budgets: using
+    /// one must not use up the other, in either order.
+    ///
+    /// Before the retry existed the only repeat was the rotation, so "at most
+    /// two requests" and "one rotation" were the same sentence. They are not
+    /// any more, and a shared counter would make a reset connection cost a
+    /// request its rotation (or a rejected visitor cost it its retry).
+    #[tokio::test]
+    async fn the_transient_retry_does_not_spend_the_visitor_rotation() {
+        let _gate = visitor_gate().await;
+        let fake = server();
+        let c = client();
+        let visitors = |query: &str| -> Vec<String> {
+            searches_for(fake, query)
+                .iter()
+                .map(|r| r.header("x-goog-eom-visitor-id").to_owned())
+                .collect()
+        };
+
+        // A 500, then (retried) a rejected visitor, then (rotated) success.
+        seed_visitor(REJECTED_VISITOR);
+        let query = planned_query("500");
+        let tracks = c.search_tracks(&query).await.expect("retry, then rotation");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(
+            visitors(&query),
+            [REJECTED_VISITOR, REJECTED_VISITOR, HOME_VISITOR],
+            "the retry repeats the request as it was; the 403 then rotates the visitor"
+        );
+
+        // A rejected visitor, then (rotated) a 500, then (retried) success.
+        seed_visitor(REJECTED_VISITOR);
+        let query = planned_query("ok,500");
+        let tracks = c.search_tracks(&query).await.expect("rotation, then retry");
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(
+            visitors(&query),
+            [REJECTED_VISITOR, HOME_VISITOR, HOME_VISITOR]
+        );
+    }
+
+    /// Three requests is the ceiling whatever goes wrong: one rotation and one
+    /// retry, and then the call ends.
+    #[tokio::test]
+    async fn a_call_never_makes_more_than_three_requests() {
+        let _gate = visitor_gate().await;
+        let fake = server();
+        let c = client();
+
+        // Rejected visitor, then a 500 that does not clear.
+        seed_visitor(REJECTED_VISITOR);
+        let query = planned_query("ok,500*");
+        let err = c
+            .search_tracks(&query)
+            .await
+            .expect_err("the 500 never clears");
+        match err {
+            Error::Api { status, .. } => assert_eq!(status, 500),
+            other => panic!("expected Error::Api, got {other:?}"),
+        }
+        assert_eq!(searches_for(fake, &query).len(), 3);
+    }
+
+    /// B11's other half: one failed continuation request used to throw away
+    /// every page already fetched — up to hundreds of tracks — because the
+    /// failure ended the whole `playlist` call. With the retry the walk carries
+    /// on, for a failing status and for a dropped connection alike.
+    #[tokio::test]
+    async fn a_playlist_whose_second_page_fails_once_still_imports_completely() {
+        let _gate = visitor_gate().await;
+        let fake = server();
+        let c = client();
+
+        for kind in ["flaky500", "flakyhangup"] {
+            let tx = tx();
+            let playlist = c
+                .playlist(&format!("PLtest_{kind}_{tx}"), 50)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("{kind}: one failed page must not fail the import: {e}")
+                });
+            let expected = [format!("k{tx}-1"), format!("k{tx}-2")];
+            assert_eq!(
+                playlist
+                    .tracks
+                    .iter()
+                    .map(|t| t.id.as_str())
+                    .collect::<Vec<_>>(),
+                expected.iter().map(String::as_str).collect::<Vec<_>>(),
+                "{kind}: both pages, the second after its retry"
+            );
+
+            let token = format!("{tx}:{kind}-2");
+            let followed = logged(&fake.requests)
+                .iter()
+                .filter(|r| r.continuation() == token)
+                .count();
+            assert_eq!(followed, 2, "{kind}: the failed request and its one retry");
+        }
     }
 
     #[tokio::test]
@@ -1411,6 +1916,53 @@ mod tests {
                 .collect::<Vec<_>>(),
             expected.iter().map(String::as_str).collect::<Vec<_>>(),
             "stops mid-page at the limit rather than taking the whole page"
+        );
+    }
+
+    /// B5, end to end: a playlist longer than one page imports whole.
+    ///
+    /// The layout is the one recorded live on 2026-11-27. The first page's
+    /// shelf ends with an element carrying the next-rows token, each response
+    /// to such a token is a list of rows to append (ending with the next token
+    /// while more remain), and the first page's section list carries a second
+    /// token that loads no tracks. The walk used to read only that second one,
+    /// so it made one request, got no rows, and returned the first page as the
+    /// whole playlist — 100 of 150 tracks for an artist's "all songs" list, with
+    /// no error to show for it.
+    #[tokio::test]
+    async fn playlist_follows_the_shelf_continuation_through_appended_pages() {
+        let _gate = visitor_gate().await;
+        let fake = server();
+        let c = client();
+        let tx = tx();
+        let playlist = c
+            .playlist(&format!("PLtest_shelf_{tx}"), 50)
+            .await
+            .expect("playlist");
+
+        assert_eq!(playlist.name, "Shelf Pagination");
+        let expected: Vec<String> = (1..=5).map(|n| format!("h{tx}-{n}")).collect();
+        assert_eq!(
+            playlist
+                .tracks
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            expected.iter().map(String::as_str).collect::<Vec<_>>(),
+            "the first page and both appended pages, in order"
+        );
+
+        let prefix = format!("{tx}:");
+        let followed: Vec<String> = logged(&fake.requests)
+            .iter()
+            .map(|r| r.continuation().to_owned())
+            .filter(|token| token.starts_with(&prefix))
+            .collect();
+        assert_eq!(
+            followed,
+            [format!("{tx}:shelf-2"), format!("{tx}:shelf-3")],
+            "only the tokens listed with the rows are followed; the section \
+             list's is not the next page of tracks"
         );
     }
 
@@ -1587,7 +2139,7 @@ mod tests {
         HOME_SCRAPE_FAILURES.store(1, std::sync::atomic::Ordering::SeqCst);
 
         let http = reqwest::Client::builder().build().expect("http client");
-        let first = context::client_version(&http, USER_AGENT).await;
+        let first = context::client_version(&http, FIREFOX_USER_AGENT).await;
         assert_eq!(
             first,
             context::FALLBACK_VERSION,
@@ -1598,7 +2150,7 @@ mod tests {
             "the planned bad home page must have been the one this call read"
         );
 
-        let second = context::client_version(&http, USER_AGENT).await;
+        let second = context::client_version(&http, FIREFOX_USER_AGENT).await;
         assert_ne!(
             second,
             context::FALLBACK_VERSION,
@@ -1608,6 +2160,262 @@ mod tests {
             second, CLIENT_VERSION,
             "the second scrape reads the value the page now carries"
         );
+        assert_eq!(
+            HOME_WITHOUT_CONSENT.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "every home-page scrape, the client-version one included, sends the consent cookie"
+        );
+    }
+
+    /// B12: a cold start fetches the home page once per thing it needs from it,
+    /// however many requests are waiting.
+    ///
+    /// Both bootstrap values — the client version and the visitor id — come
+    /// from a `GET` of the home page, and nothing de-duplicated the fetches in
+    /// flight: six concurrent first requests made twelve home-page requests and
+    /// pooled six visitor ids. `join!` polls all six before the first scrape
+    /// has an answer, which is that cold start in miniature.
+    #[tokio::test]
+    async fn concurrent_cold_requests_fetch_the_home_page_once_per_resource() {
+        let _gate = visitor_gate().await;
+        let fake = server();
+        let c = client();
+        // Cold on both counts: a version cache nothing has filled, and an
+        // empty visitor pool.
+        let _fresh = context::FreshClientVersionCache::install();
+        identity::seed_pool_for_test(&[]);
+
+        let tx = tx();
+        let queries: Vec<String> = (0..6).map(|n| format!("cold-start-{tx}-{n}")).collect();
+        let before = home_requests(fake);
+        let results = tokio::join!(
+            c.search_tracks(&queries[0]),
+            c.search_tracks(&queries[1]),
+            c.search_tracks(&queries[2]),
+            c.search_tracks(&queries[3]),
+            c.search_tracks(&queries[4]),
+            c.search_tracks(&queries[5]),
+        );
+        let results = [
+            results.0, results.1, results.2, results.3, results.4, results.5,
+        ];
+        for result in &results {
+            assert_eq!(result.as_ref().map(Vec::len).ok(), Some(1), "{result:?}");
+        }
+
+        assert_eq!(
+            home_requests(fake) - before,
+            2,
+            "one home-page request for the client version and one for the visitor \
+             id — not one of each per waiting request"
+        );
+        assert_eq!(
+            identity::pooled_ids_for_test(),
+            [HOME_VISITOR],
+            "one fetch pools one id"
+        );
+        // And every request went out with what those two fetches produced.
+        for query in &queries {
+            let sent = searches_for(fake, query);
+            assert_eq!(sent.len(), 1, "{query}");
+            assert_eq!(sent[0].header("x-youtube-client-version"), CLIENT_VERSION);
+            assert_eq!(sent[0].header("x-goog-eom-visitor-id"), HOME_VISITOR);
+        }
+    }
+
+    /// A failed scrape is shared by the requests that waited for it, and still
+    /// not remembered.
+    ///
+    /// The first half is what keeps the single flight from making a bad moment
+    /// worse: "wait, look again, scrape if it is still empty" would turn four
+    /// waiting requests into four scrapes one after another, each as slow as
+    /// the failure it repeats. The second half is the contract
+    /// `a_failed_client_version_scrape_is_not_remembered` already pins for one
+    /// caller at a time. One bad home page is planned: with a scrape per caller
+    /// the other three would read the good page and return the real version.
+    #[tokio::test]
+    async fn concurrent_requests_share_one_failed_client_version_scrape() {
+        let _gate = visitor_gate().await;
+        let fake = server();
+        let _fresh = context::FreshClientVersionCache::install();
+        HOME_SCRAPE_FAILURES.store(1, std::sync::atomic::Ordering::SeqCst);
+
+        let http = reqwest::Client::builder().build().expect("http client");
+        let before = home_requests(fake);
+        let versions = tokio::join!(
+            context::client_version(&http, FIREFOX_USER_AGENT),
+            context::client_version(&http, FIREFOX_USER_AGENT),
+            context::client_version(&http, FIREFOX_USER_AGENT),
+            context::client_version(&http, FIREFOX_USER_AGENT),
+        );
+        assert_eq!(
+            [versions.0, versions.1, versions.2, versions.3],
+            [context::FALLBACK_VERSION; 4],
+            "the one scrape found no version, so every caller that shared it falls back"
+        );
+        assert_eq!(
+            home_requests(fake) - before,
+            1,
+            "four callers, one scrape — not four in a row"
+        );
+        // Swapped rather than loaded, so a planned failure nobody spent cannot
+        // be left armed for whichever test runs next.
+        assert_eq!(
+            HOME_SCRAPE_FAILURES.swap(0, std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the planned bad page must have been the one scrape these calls shared"
+        );
+
+        // Not remembered: the next call scrapes again and gets the real version.
+        assert_eq!(
+            context::client_version(&http, FIREFOX_USER_AGENT).await,
+            CLIENT_VERSION
+        );
+        assert_eq!(home_requests(fake) - before, 2);
+    }
+
+    /// The same for the visitor id, where a failed fetch is an error rather
+    /// than a fallback: the request that fetched reports its own failure, and
+    /// the ones that waited report that failure too — once, without a fetch of
+    /// their own — and the next call fetches again.
+    #[tokio::test]
+    async fn concurrent_requests_share_one_failed_visitor_fetch() {
+        let _gate = visitor_gate().await;
+        let fake = server();
+        identity::seed_pool_for_test(&[]);
+        HOME_HANG_UPS.store(1, std::sync::atomic::Ordering::SeqCst);
+
+        let http = reqwest::Client::builder().build().expect("http client");
+        let before = home_requests(fake);
+        let outcomes = tokio::join!(
+            identity::visitor_data(&http, FIREFOX_USER_AGENT),
+            identity::visitor_data(&http, FIREFOX_USER_AGENT),
+            identity::visitor_data(&http, FIREFOX_USER_AGENT),
+        );
+        assert_eq!(
+            home_requests(fake) - before,
+            1,
+            "three callers, one fetch — not three in a row"
+        );
+        assert_eq!(
+            HOME_HANG_UPS.swap(0, std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the planned hang-up must have been the one fetch these calls shared"
+        );
+
+        let outcomes = [outcomes.0, outcomes.1, outcomes.2];
+        let led = outcomes
+            .iter()
+            .filter(|o| matches!(o, Err(Error::Http(_))))
+            .count();
+        let shared: Vec<&String> = outcomes
+            .iter()
+            .filter_map(|o| match o {
+                Err(Error::Bootstrap(message)) => Some(message),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            (led, shared.len()),
+            (1, 2),
+            "the fetching caller keeps its transport error; the waiters are told \
+             the fetch they waited for failed: {outcomes:?}"
+        );
+        for message in shared {
+            assert!(
+                message.contains("network error"),
+                "the cause must reach the callers that did not fetch: {message}"
+            );
+        }
+        assert!(identity::pooled_ids_for_test().is_empty());
+
+        // Not remembered: the next call fetches again, and this time it works.
+        assert_eq!(
+            identity::visitor_data(&http, FIREFOX_USER_AGENT)
+                .await
+                .expect("the second fetch succeeds"),
+            HOME_VISITOR
+        );
+        assert_eq!(home_requests(fake) - before, 2);
+    }
+
+    /// One dropped connection at cold start costs nobody their request.
+    ///
+    /// The single flight and the transient retry have to agree here: the
+    /// request that fetched the visitor id sees a transport error, the ones
+    /// that waited see the shared failure, and *both* count as transient — so
+    /// all of them try again, share the second fetch, and succeed. If the
+    /// shared failure were final, one blip would fail every waiting request
+    /// while the one that happened to fetch recovered.
+    #[tokio::test]
+    async fn a_dropped_home_page_fetch_is_recovered_by_every_waiting_request() {
+        let _gate = visitor_gate().await;
+        let fake = server();
+        let c = client();
+        // The version is warm, so the planned hang-up lands on the visitor
+        // fetch rather than on the version scrape that would otherwise run
+        // first.
+        let _fresh = context::FreshClientVersionCache::install();
+        let http = reqwest::Client::builder().build().expect("http client");
+        assert_eq!(
+            context::client_version(&http, FIREFOX_USER_AGENT).await,
+            CLIENT_VERSION
+        );
+        identity::seed_pool_for_test(&[]);
+        HOME_HANG_UPS.store(1, std::sync::atomic::Ordering::SeqCst);
+
+        let tx = tx();
+        let queries: Vec<String> = (0..4).map(|n| format!("cold-blip-{tx}-{n}")).collect();
+        let before = home_requests(fake);
+        let results = tokio::join!(
+            c.search_tracks(&queries[0]),
+            c.search_tracks(&queries[1]),
+            c.search_tracks(&queries[2]),
+            c.search_tracks(&queries[3]),
+        );
+        for result in [results.0, results.1, results.2, results.3] {
+            assert_eq!(
+                result.as_ref().map(Vec::len).ok(),
+                Some(1),
+                "every request recovers: {result:?}"
+            );
+        }
+        assert_eq!(
+            home_requests(fake) - before,
+            2,
+            "the fetch that was dropped, and the one fetch all four retries shared"
+        );
+        assert_eq!(
+            HOME_HANG_UPS.swap(0, std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the planned hang-up must have been spent on the first of those"
+        );
+        for query in &queries {
+            assert_eq!(
+                searches_for(fake, query).len(),
+                1,
+                "the failed attempt never got as far as the search request: {query}"
+            );
+        }
+    }
+
+    /// The backend runs these calls on a multi-threaded runtime, so every
+    /// future the crate hands out has to stay `Send`. The lock and the timer in
+    /// `wait.rs` are written by hand and now sit inside all of them; a waker
+    /// list or a guard that is not `Send` would break the dependent crate's
+    /// build rather than a test here, so it is checked here first.
+    #[test]
+    fn the_public_futures_are_send() {
+        fn assert_send<T: Send>(_: T) {}
+        let c = Client::new().expect("client");
+        assert_send(c.search_tracks("q"));
+        assert_send(c.search_artists("q"));
+        assert_send(c.search_albums("q"));
+        assert_send(c.album("MPREb_x"));
+        assert_send(c.artist("UCx"));
+        assert_send(c.playlist("PLx", 1));
+        assert_send(c.track_credits("v"));
+        assert_send(crate::player::resolve("v"));
     }
 
     #[tokio::test]
@@ -1657,7 +2465,8 @@ mod tests {
 
     /// A non-JSON body on a non-success status is an HTTP-level refusal: keeping
     /// the status and the server's own words is what the caller can act on, where
-    /// "could not parse" would hide both. It must not be retried (only a 403 is).
+    /// "could not parse" would hide both. A 5xx gets the one transient retry like
+    /// any other, and what is reported after it is still the server's own answer.
     #[tokio::test]
     async fn a_non_json_error_body_is_reported_as_an_api_error() {
         let _gate = visitor_gate().await;
@@ -1683,47 +2492,7 @@ mod tests {
             .iter()
             .filter(|r| r.endpoint() == "search" && r.query() == ALWAYS_500_HTML)
             .count();
-        assert_eq!(attempts, 1, "only a 403 is retried");
-    }
-
-    /// The server-provided `error.message` is user-facing text: a huge or
-    /// multi-line value is capped and flattened instead of being copied whole.
-    #[test]
-    fn a_huge_server_error_message_is_capped_to_one_line() {
-        let huge = format!("first line\n{}", "x".repeat(10_000));
-        let parsed = json!({ "error": { "message": huge } });
-
-        let message = api_message(&parsed);
-        assert_eq!(
-            message.chars().count(),
-            MAX_API_MESSAGE_CHARS + 1,
-            "the message is capped plus the ellipsis"
-        );
-        assert!(message.starts_with("first line x"));
-        assert!(message.ends_with('…'));
-        assert!(!message.contains('\n'), "the message must be one line");
-    }
-
-    /// A huge non-JSON error body must not materialise every word before
-    /// truncating: the excerpt is one bounded pass (see `single_line_excerpt`).
-    #[test]
-    fn body_excerpt_is_bounded_on_a_large_repetitive_body() {
-        let body = vec![b'x'; 8 * 1024 * 1024];
-        let excerpt = body_excerpt(&body);
-        assert_eq!(
-            excerpt.chars().count(),
-            MAX_ERROR_EXCERPT_CHARS + 1,
-            "a repetitive body yields at most the excerpt plus the ellipsis"
-        );
-        assert!(excerpt.ends_with('…'));
-    }
-
-    #[test]
-    fn single_line_excerpt_collapses_whitespace_at_the_boundary() {
-        assert_eq!(single_line_excerpt("  a \n\t b  ", 8), "a b");
-        assert_eq!(single_line_excerpt("a b c", 3), "a b…");
-        assert_eq!(single_line_excerpt("a b", 3), "a b");
-        assert_eq!(single_line_excerpt("a b", 2), "a …");
+        assert_eq!(attempts, 2, "a 5xx is retried once, and only once");
     }
 
     /// A body the server *declares* larger than the ceiling is rejected from the

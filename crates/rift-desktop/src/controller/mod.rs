@@ -90,6 +90,29 @@ mod tasks;
 /// asks the backend for one cheap HEAD request every ten seconds.
 const ONLINE_PROBE_INTERVAL: Duration = Duration::from_secs(10);
 
+/// How long a reachability probe may stay unanswered before it is written off.
+///
+/// The probe itself is capped at 2 s by the backend, so an answer this late is
+/// not coming: the task was dropped without reporting (the runtime was shutting
+/// down, or it panicked). Without a deadline `probe_in_flight` would stay set
+/// and no probe would ever be sent again — the UI would keep whatever
+/// reachability it last saw for the rest of the session.
+const ONLINE_PROBE_LOST_AFTER: Duration = Duration::from_secs(30);
+
+/// Whether a new reachability probe may be started.
+///
+/// Not while one is in flight — unless that one has been unanswered for
+/// [`ONLINE_PROBE_LOST_AFTER`] — and not before [`ONLINE_PROBE_INTERVAL`] has
+/// passed since the last one was sent. `since_last` is `None` when no probe has
+/// been sent yet.
+fn probe_due(in_flight: bool, since_last: Option<Duration>) -> bool {
+    match since_last {
+        None => !in_flight,
+        Some(elapsed) if in_flight => elapsed >= ONLINE_PROBE_LOST_AFTER,
+        Some(elapsed) => elapsed >= ONLINE_PROBE_INTERVAL,
+    }
+}
+
 // `CoverImage` lives in `crate::cover`; it is re-exported here because it is part of
 // this module's public event API (`crate::controller::CoverImage` is the path
 // `app.rs` already uses).
@@ -170,6 +193,9 @@ pub enum ControllerEvent {
     },
     /// Result of a requested update check.
     UpdateStatus(UpdateStatus),
+    /// An update check ended without a status (the error itself is reported as
+    /// [`ControllerEvent::Error`]); the UI stops showing "Checking…".
+    UpdateCheckFailed,
     /// A cover URL finished downloading and decoding.
     Cover(CoverImage),
     /// The cover request failed (or this is preview mode, which has no network);
@@ -293,15 +319,6 @@ pub struct Controller {
 
     /// Mirror of the persisted library (for id-addressable sidebar actions).
     library: Library,
-    /// Mirror of the backend's download state.
-    ///
-    /// The backend sends lifecycle transitions as whole [`DownloadState`]
-    /// snapshots and throttled per-chunk fractions as
-    /// [`rift::BackendEvent::DownloadProgress`]. Fractions are applied to this
-    /// mirror and forwarded as [`ControllerEvent::DownloadProgress`] (`id` +
-    /// permille) so a tick never clones the status sets; only lifecycle
-    /// transitions carry a whole snapshot.
-    downloads: DownloadState,
     /// The current track, as last announced by the backend.
     current_track: Option<Track>,
     /// Last known volume (for `Action::SaveVolume`, which carries no value).
@@ -409,7 +426,6 @@ impl Controller {
             pending_page: None,
             last_page: None,
             library: Library::default(),
-            downloads: DownloadState::default(),
             current_track: None,
             volume: 1.0,
             tracks: TrackCache::default(),
@@ -449,7 +465,6 @@ impl Controller {
             .bootstrap()
             .map_err(|message| anyhow::anyhow!("{message}"))?;
         self.volume = bootstrap.volume;
-        self.downloads = bootstrap.downloads.clone();
         self.current_track = bootstrap.track.clone();
         self.apply_library(&bootstrap.library);
         if let Some(track) = &bootstrap.track {
@@ -842,17 +857,14 @@ impl Controller {
                 self.apply_library(&library);
                 ControllerEvent::Library(library)
             }
-            Event::Downloads(downloads) => {
-                self.downloads = downloads.clone();
-                ControllerEvent::Downloads(downloads)
-            }
+            // Download state is forwarded, not mirrored: nothing in the
+            // controller reads it (the UI state is the one consumer), and a
+            // mirror cost a clone of the whole status sets per lifecycle event.
+            // Lifecycle transitions arrive as whole `DownloadState` snapshots;
+            // the throttled per-chunk fractions arrive as `id` + permille so a
+            // progress tick never carries the sets at all.
+            Event::Downloads(downloads) => ControllerEvent::Downloads(downloads),
             Event::DownloadProgress { id, permille } => {
-                // Per-chunk progress is not a lifecycle transition: update the
-                // mirror and forward only the fraction. Cloning the whole
-                // `DownloadState` here (as an earlier version did) re-cloned the
-                // status sets on every 100 ms tick, which is exactly what this
-                // event exists to avoid.
-                self.downloads.progress.insert(id.clone(), permille);
                 ControllerEvent::DownloadProgress { id, permille }
             }
             Event::Error(message) => ControllerEvent::Error(message),
@@ -875,13 +887,14 @@ impl Controller {
     // -----------------------------------------------------------------
 
     fn maybe_probe_online(&mut self) {
-        if !self.live || self.probe_in_flight {
+        if !self.live {
             return;
         }
-        let due = self
-            .last_probe
-            .is_none_or(|at| at.elapsed() >= ONLINE_PROBE_INTERVAL);
-        if due {
+        let since_last = self.last_probe.map(|at| at.elapsed());
+        if probe_due(self.probe_in_flight, since_last) {
+            // A probe that never answered is forgotten here, so the fresh one
+            // is not refused as a duplicate.
+            self.probe_in_flight = false;
             self.probe_online();
         }
     }

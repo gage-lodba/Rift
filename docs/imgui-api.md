@@ -88,7 +88,10 @@ The UI is resolution-independent and needs **no API call from screens**:
 * A scale change invalidates the metrics/slot caches and rebuilds the atlas (one
   full `updated` texture upload with the same texture id 1); the atlas starts at
   1024² and can grow to 2048², which is enough for 4 Inter weights + both icon
-  fonts at any single scale. There is exactly one atlas variant at a time (the
+  fonts at any single scale in normal use. If it does fill up at 2048² (a long
+  session at a high scale factor), `Fonts::begin_frame` empties it and the frame
+  re-rasterises what it draws (one whole upload; at most once per 120 frames) —
+  the shelf packer cannot evict single glyphs. There is exactly one atlas variant at a time (the
   current scale), so memory stays bounded after monitor changes.
 * Once the atlas exists, newly rasterised glyphs are uploaded as dirty-rectangle
   `updated` regions rather than re-copying the whole image; growth and scale

@@ -93,8 +93,12 @@ pub enum AudioCmd {
     /// have replaced it in the meantime. `Stop` is unconditional and would race
     /// that newer play, so this conditional retire exists for that window only.
     StopIfPlaying(u64),
-    /// Seek to an absolute position in seconds.
-    Seek(f64),
+    /// Seek to an absolute position in seconds. The second field is the
+    /// manager's seek epoch for this seek; every later
+    /// [`AudioEvent::Position`] echoes the last epoch the thread has seen, so
+    /// the manager can drop a position that was measured before the seek was
+    /// applied.
+    Seek(f64, u64),
     /// Volume in 0.0..=1.0.
     Volume(f32),
     /// Shut the thread down: stop playback and leave the loop. Sent by the
@@ -126,6 +130,26 @@ fn fade_progress(elapsed: Duration, dur: Duration) -> f32 {
     (elapsed.as_secs_f32() / dur.as_secs_f32().max(0.001)).clamp(0.0, 1.0)
 }
 
+/// How long a fade has effectively been running at `now`: the wall time since
+/// it started, minus every pause — the finished ones (`paused_for`) and the one
+/// still in progress (`paused_at`).
+///
+/// Counting the pause in progress is what makes "a paused fade does not move"
+/// true. Subtracting only the finished pauses let the ramp keep advancing for
+/// as long as playback stayed paused: the (silent) tail's volume was walked
+/// down, and on resume it started from that wrong level until the next tick
+/// put it back — an audible dip in the outgoing track right after un-pausing.
+fn fade_elapsed(
+    start: Instant,
+    now: Instant,
+    paused_for: Duration,
+    paused_at: Option<Instant>,
+) -> Duration {
+    let wall = now.saturating_duration_since(start);
+    let pausing = paused_at.map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
+    wall.saturating_sub(paused_for).saturating_sub(pausing)
+}
+
 fn decode(data: Vec<u8>) -> Result<Decoder<Cursor<Vec<u8>>>, rodio::decoder::DecoderError> {
     let len = data.len() as u64;
     Decoder::builder()
@@ -140,8 +164,9 @@ pub enum AudioEvent {
     /// the play identity it belongs to.
     Duration(f64, u64),
     /// Current playback position in seconds, tagged with the play identity it
-    /// belongs to.
-    Position(f64, u64),
+    /// belongs to and the seek epoch of the last [`AudioCmd::Seek`] the thread
+    /// had applied when it measured the position.
+    Position(f64, u64, u64),
     /// The current track finished playing. The tag is the identity of the track
     /// that ended, so a queued end from the outgoing track cannot advance the
     /// playback that replaced it.
@@ -149,10 +174,11 @@ pub enum AudioEvent {
     /// The current track's bytes wouldn't decode (e.g. a corrupt offline
     /// file). The track is unplayable, but the queue can still advance.
     DecodeFailed(String),
-    /// Device-level failure; playback can't continue at all. The thread stops
-    /// after reporting it, so no play identity survives this event and no tagged
+    /// Device-level failure: no output device could be opened. Nothing is
+    /// playing, so no play identity survives this event and no tagged
     /// [`AudioEvent::Position`]/[`AudioEvent::Duration`]/[`AudioEvent::Ended`]
-    /// follows it.
+    /// follows it until a later play request manages to open a device (the
+    /// thread keeps running and retries the open on every `Play`/`Crossfade`).
     Failed(String),
 }
 
@@ -217,54 +243,206 @@ fn run(
         "audio output host: {}",
         rodio::cpal::default_host().id().name()
     );
-    let device = match DeviceSinkBuilder::open_default_sink() {
-        Ok(d) => d,
+    let open = || DeviceSinkBuilder::open_default_sink().map_err(|e| e.to_string());
+    let mut deferred = Deferred::default();
+    let (device, first) = match open() {
+        Ok(device) => (device, None),
         Err(e) => {
+            // No output device right now (a Bluetooth headset that has not
+            // connected yet, a sound server that is restarting). Report it, but
+            // keep the thread: the next play request tries again, so a device
+            // that appears later works without restarting the app.
             error!("failed to open audio output device: {e}");
             let _ = events.send(AudioEvent::Failed(format!("no audio output device: {e}")));
-            return;
+            match wait_for_device(&rx, open, &mut deferred) {
+                Some((device, cmd)) => (device, Some(cmd)),
+                None => {
+                    info!("audio thread stopped (no output device was ever available)");
+                    return;
+                }
+            }
         }
     };
     let mut state = AudioState::new(device, events, crossfade_epoch);
+    if let Some(volume) = deferred.volume {
+        state.volume(volume);
+    }
+    if let Some(epoch) = deferred.seek_epoch {
+        state.note_seek_epoch(epoch);
+    }
     info!(
         "audio thread started (+{:.1} ms opening the default device)",
         opened.elapsed().as_secs_f64() * 1000.0
     );
 
-    loop {
+    // The play request that brought the device up is handled before anything
+    // else, exactly as if the device had been there when it arrived.
+    let mut running = first.is_none_or(|cmd| dispatch(&mut state, cmd));
+    while running {
         // Tick fast enough for smooth fades while one is in progress; idle
         // slower the rest of the time.
         match rx.recv_timeout(state.tick_interval()) {
-            Ok(cmd) => match cmd {
-                AudioCmd::Play(data, ack, requested_play_id) => {
-                    state.play(data, ack, requested_play_id);
-                }
-                AudioCmd::Crossfade(data, fade, ack, token, requested_play_id) => {
-                    state.crossfade(data, fade, ack, token, requested_play_id);
-                }
-                AudioCmd::Pause => state.pause(),
-                AudioCmd::Resume => state.resume(),
-                AudioCmd::Stop => state.stop(),
-                AudioCmd::StopIfPlaying(expected) => state.stop_if_playing(expected),
-                AudioCmd::Seek(secs) => state.seek(secs),
-                AudioCmd::Volume(v) => state.volume(v),
-                // The backend is shutting down: silence playback and leave the
-                // loop, dropping the output device on this thread.
-                AudioCmd::Shutdown => break,
-            },
+            Ok(cmd) => running = dispatch(&mut state, cmd),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-
-        state.tick();
+        if running {
+            state.tick();
+        }
     }
     info!("audio thread stopped");
 }
 
+/// Apply one command to the live audio state. Returns `false` when the thread
+/// should stop.
+fn dispatch(state: &mut AudioState, cmd: AudioCmd) -> bool {
+    match cmd {
+        AudioCmd::Play(data, ack, requested_play_id) => {
+            state.play(data, ack, requested_play_id);
+        }
+        AudioCmd::Crossfade(data, fade, ack, token, requested_play_id) => {
+            state.crossfade(data, fade, ack, token, requested_play_id);
+        }
+        AudioCmd::Pause => state.pause(),
+        AudioCmd::Resume => state.resume(),
+        AudioCmd::Stop => state.stop(),
+        AudioCmd::StopIfPlaying(expected) => state.stop_if_playing(expected),
+        AudioCmd::Seek(secs, epoch) => state.seek(secs, epoch),
+        AudioCmd::Volume(v) => state.volume(v),
+        // The backend is shutting down: silence playback and leave the
+        // loop, dropping the output device on this thread.
+        AudioCmd::Shutdown => return false,
+    }
+    true
+}
+
+/// What the thread was told while it had no output device and still owes the
+/// audio state it eventually builds.
+#[derive(Debug, Default, PartialEq)]
+struct Deferred {
+    /// The last master volume.
+    volume: Option<f32>,
+    /// The last seek epoch (see [`AudioCmd::Seek`]).
+    seek_epoch: Option<u64>,
+}
+
+/// Serve commands while there is no output device, until a play request
+/// manages to open one.
+///
+/// Returns the opened device together with the play/crossfade command that
+/// triggered the successful open (the caller runs it), or `None` when the
+/// backend shut down first. While waiting:
+///
+/// * `Play`/`Crossfade` retry `open`; on failure the request is answered through
+///   its ack with the reason, so the manager reports "could not play" instead
+///   of timing out on a silent thread;
+/// * the last `Volume` and the last seek epoch are remembered in `deferred`
+///   for the eventual state (the epoch must not be lost: position events echo
+///   it, and the manager drops any that do not match its own);
+/// * the other transport commands have nothing to act on and are dropped.
+///
+/// Generic over the device so the retry logic is testable without audio
+/// hardware.
+fn wait_for_device<D>(
+    rx: &Receiver<AudioCmd>,
+    mut open: impl FnMut() -> Result<D, String>,
+    deferred: &mut Deferred,
+) -> Option<(D, AudioCmd)> {
+    loop {
+        match rx.recv().ok()? {
+            AudioCmd::Shutdown => return None,
+            AudioCmd::Volume(v) => deferred.volume = Some(v),
+            AudioCmd::Seek(_, epoch) => deferred.seek_epoch = Some(epoch),
+            cmd @ (AudioCmd::Play(..) | AudioCmd::Crossfade(..)) => match open() {
+                Ok(device) => {
+                    info!("audio output device opened on a play request");
+                    return Some((device, cmd));
+                }
+                Err(e) => {
+                    let message = format!("no audio output device: {e}");
+                    let (AudioCmd::Play(_, ack, _) | AudioCmd::Crossfade(_, _, ack, _, _)) = cmd
+                    else {
+                        continue;
+                    };
+                    if let Some(ack) = ack {
+                        let _ = ack.send(Err(message));
+                    }
+                }
+            },
+            AudioCmd::Pause | AudioCmd::Resume | AudioCmd::Stop | AudioCmd::StopIfPlaying(_) => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{checked_earlier, seek_target};
+    use super::{checked_earlier, seek_target, wait_for_device, AudioCmd, Deferred};
     use std::time::{Duration, Instant};
+
+    /// A missing output device at startup is not final: every play request
+    /// retries the open. A failed retry answers the request's ack (so the
+    /// manager reports it instead of timing out), a successful one hands back
+    /// the device and the very request that opened it, and the volume set in
+    /// the meantime is kept for the new state.
+    #[test]
+    fn a_play_request_retries_the_device_until_one_opens() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (ack_tx, mut ack_rx) = tokio::sync::oneshot::channel();
+        tx.send(AudioCmd::Volume(0.25)).unwrap();
+        tx.send(AudioCmd::Seek(30.0, 4)).unwrap();
+        tx.send(AudioCmd::Pause).unwrap();
+        tx.send(AudioCmd::Play(vec![1], Some(ack_tx), 7)).unwrap();
+        tx.send(AudioCmd::Play(vec![2], None, 9)).unwrap();
+
+        let mut attempts = 0;
+        let mut deferred = Deferred::default();
+        let opened = wait_for_device(
+            &rx,
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err("still unplugged".to_owned())
+                } else {
+                    Ok("device")
+                }
+            },
+            &mut deferred,
+        );
+
+        let failed = ack_rx.try_recv().expect("the first play was answered");
+        assert_eq!(
+            failed,
+            Err("no audio output device: still unplugged".to_owned())
+        );
+        let (device, cmd) = opened.expect("the second play opened the device");
+        assert_eq!(device, "device");
+        assert!(
+            matches!(cmd, AudioCmd::Play(ref data, None, 9) if data == &[2]),
+            "the request that opened the device is handed back to be played"
+        );
+        assert_eq!(attempts, 2, "only play requests probe the device");
+        assert_eq!(
+            deferred,
+            Deferred {
+                volume: Some(0.25),
+                seek_epoch: Some(4),
+            },
+            "the volume and the seek epoch are kept for the new state"
+        );
+    }
+
+    /// Shutdown (or a dropped backend) ends the wait without a device.
+    #[test]
+    fn waiting_for_a_device_ends_on_shutdown_or_disconnect() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(AudioCmd::Shutdown).unwrap();
+        let opened = wait_for_device(&rx, || Ok(()), &mut Deferred::default());
+        assert!(opened.is_none(), "shutdown wins without opening a device");
+
+        let (tx, rx) = std::sync::mpsc::channel::<AudioCmd>();
+        drop(tx);
+        assert!(wait_for_device(&rx, || Ok(()), &mut Deferred::default()).is_none());
+    }
 
     /// The tick clock is seeded one interval back; subtracting more than the
     /// machine's uptime must degrade to "now" instead of panicking. This test
@@ -362,5 +540,42 @@ mod tests {
         assert_eq!(fade_progress(Duration::from_secs(30), dur), 1.0);
         // A zero duration is a hard cut, not a division by zero.
         assert_eq!(fade_progress(Duration::from_secs(1), Duration::ZERO), 1.0);
+    }
+
+    /// The effective fade time stands still for the whole of a pause, including
+    /// the pause that is still in progress — not only once it has been folded
+    /// into `paused_for` at resume.
+    #[test]
+    fn the_effective_fade_time_stands_still_while_paused() {
+        use super::fade_elapsed;
+
+        let start = Instant::now();
+        let at = |secs: u64| start + Duration::from_secs(secs);
+
+        // Running: plain wall time.
+        assert_eq!(
+            fade_elapsed(start, at(3), Duration::ZERO, None),
+            Duration::from_secs(3)
+        );
+        // Paused at 1 s and still paused ten seconds later: still 1 s.
+        assert_eq!(
+            fade_elapsed(start, at(11), Duration::ZERO, Some(at(1))),
+            Duration::from_secs(1)
+        );
+        // Resumed at 11 s (the pause folded into `paused_for`), one second on.
+        assert_eq!(
+            fade_elapsed(start, at(12), Duration::from_secs(10), None),
+            Duration::from_secs(2)
+        );
+        // A second pause on top of an earlier, finished one.
+        assert_eq!(
+            fade_elapsed(start, at(20), Duration::from_secs(10), Some(at(13))),
+            Duration::from_secs(3)
+        );
+        // Clock oddities never underflow.
+        assert_eq!(
+            fade_elapsed(at(5), start, Duration::from_secs(99), Some(at(9))),
+            Duration::ZERO
+        );
     }
 }

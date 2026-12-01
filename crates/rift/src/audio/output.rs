@@ -16,8 +16,8 @@ use tokio::sync::oneshot;
 use tracing::{debug, error, warn};
 
 use super::{
-    checked_earlier, decode, fade_progress, seek_target, AudioEvent, CROSSFADE_CANCELLED,
-    IDLE_PLAY_ID,
+    checked_earlier, decode, fade_elapsed, fade_progress, seek_target, AudioEvent,
+    CROSSFADE_CANCELLED, IDLE_PLAY_ID,
 };
 
 /// Decoder acknowledgement shared by [`super::AudioCmd::Play`] and
@@ -61,6 +61,9 @@ pub(super) struct AudioState {
     /// identity in place — and every position/duration/end event echoes it, so
     /// the manager can discard events queued for a track it has already left.
     play_id: u64,
+    /// The seek epoch of the last `Seek` this thread applied; echoed by every
+    /// position event (see [`AudioCmd::Seek`]).
+    seek_epoch: u64,
     /// Master volume (0.0..=1.0), applied to every player including fade-outs.
     volume: f32,
     /// Paces position ticks at ~4 Hz: a crossfade tightens the loop to 30 ms
@@ -89,6 +92,7 @@ impl AudioState {
             fading: Vec::new(),
             active: false,
             play_id: IDLE_PLAY_ID,
+            seek_epoch: 0,
             volume: 1.0,
             last_position: checked_earlier(Instant::now(), Duration::from_secs(1)),
         }
@@ -319,9 +323,20 @@ impl AudioState {
         }
     }
 
+    /// Record the manager's seek epoch without seeking (a seek that arrived
+    /// while there was no output device).
+    pub(super) fn note_seek_epoch(&mut self, epoch: u64) {
+        self.seek_epoch = epoch;
+    }
+
     /// Seek the live player; an invalid target is ignored rather than panicking
     /// the unsupervised audio thread.
-    pub(super) fn seek(&mut self, secs: f64) {
+    ///
+    /// The epoch is adopted whether or not the seek itself succeeds: it says
+    /// "this thread has seen that seek", which is what the positions reported
+    /// from here on are stamped with.
+    pub(super) fn seek(&mut self, secs: f64, epoch: u64) {
+        self.seek_epoch = epoch;
         match seek_target(secs) {
             Some(target) => {
                 if let Err(e) = self.player.try_seek(target) {
@@ -346,16 +361,14 @@ impl AudioState {
     /// have run their course.
     ///
     /// This runs even while paused: a paused ramp's effective elapsed time does
-    /// not move, so it neither advances nor completes until playback resumes.
+    /// not move ([`fade_elapsed`] subtracts the pause in progress as well as
+    /// the finished ones), so it neither advances nor completes until playback
+    /// resumes — and resumes at the level it was paused at.
     fn advance_fades(&mut self) {
         let now = Instant::now();
         let volume = self.volume;
         self.fading.retain(|f| {
-            // The ramp is wall-clock based, so subtract the time spent paused.
-            // While paused the *effective* elapsed time does not move, so the
-            // fade neither advances nor completes until playback resumes.
-            let wall = now.saturating_duration_since(f.start);
-            let elapsed = wall.saturating_sub(f.paused_for);
+            let elapsed = fade_elapsed(f.start, now, f.paused_for, f.paused_at);
             let t = fade_progress(elapsed, f.dur);
             if f.paused_at.is_none() && (t >= 1.0 || f.player.empty()) {
                 false
@@ -390,6 +403,7 @@ impl AudioState {
                 let _ = self.events.send(AudioEvent::Position(
                     self.player.get_pos().as_secs_f64(),
                     self.play_id,
+                    self.seek_epoch,
                 ));
             }
         }

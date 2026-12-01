@@ -66,10 +66,9 @@ impl BackendHandle {
                 .latest
                 .as_deref()
                 .is_some_and(|l| is_newer(l, &current));
-            status.url = json
-                .get("html_url")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
+            status.url = Some(release_page_url(
+                json.get("html_url").and_then(|v| v.as_str()),
+            ));
         } else {
             warn!("update check failed to reach GitHub");
         }
@@ -106,6 +105,23 @@ impl BackendHandle {
         // credentials to the OS opener (they are not used by the destination and
         // would surface in the process listing). The rest of the URL still opens.
         open_external(&strip_url_credentials(&url))
+    }
+}
+
+/// The page the "Download" action opens for a release.
+///
+/// The API answer names one (`html_url`), and it is used only when it is what
+/// it should be: a page under this project's own releases on github.com.
+/// Anything else — a different host, a different repository, a value that is
+/// not a clean URL — is replaced by the project's "latest release" page. The
+/// link ends up in the user's browser behind a button labelled as Rift's
+/// update, so where it points is not something to take from a response body on
+/// trust: a tampered or mis-proxied answer could otherwise put any site there.
+fn release_page_url(html_url: Option<&str>) -> String {
+    let releases = format!("https://github.com/{RELEASE_REPO}/releases/");
+    match html_url {
+        Some(url) if url.starts_with(&releases) && is_openable_url(url) => url.to_owned(),
+        _ => format!("{releases}latest"),
     }
 }
 
@@ -160,6 +176,21 @@ fn strip_url_credentials(url: &str) -> String {
     parsed.to_string()
 }
 
+/// Wait for a short-lived launcher child on a detached thread.
+///
+/// `xdg-open`/`open` exit as soon as they have handed the URL over, but a child
+/// that is never waited on stays a zombie until Rift exits — one per opened
+/// link. The wait is off-thread so a launcher that lingers cannot block the
+/// caller; a failure to spawn the reaper only costs that one zombie.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn reap_in_background(mut child: std::process::Child) {
+    let _ = std::thread::Builder::new()
+        .name("rift-open-url".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
 /// Hand `url` to the platform's default browser.
 ///
 /// Split out (and pure of backend state) so the gate above is the only thing an
@@ -170,7 +201,7 @@ fn open_external(url: &str) -> Result<(), String> {
         std::process::Command::new("xdg-open")
             .arg(url)
             .spawn()
-            .map(|_| ())
+            .map(reap_in_background)
             .map_err(|e| format!("could not open browser: {e}"))
     }
     #[cfg(target_os = "macos")]
@@ -178,7 +209,7 @@ fn open_external(url: &str) -> Result<(), String> {
         std::process::Command::new("open")
             .arg(url)
             .spawn()
-            .map(|_| ())
+            .map(reap_in_background)
             .map_err(|e| format!("could not open browser: {e}"))
     }
     #[cfg(windows)]
@@ -232,12 +263,27 @@ async fn body_bounded(mut response: reqwest::Response, limit: usize) -> Option<V
     Some(body)
 }
 
-/// Compare two dotted version strings (e.g. "0.2.0" vs "0.1.3"), returning true
-/// if `latest` is strictly newer. Non-numeric/missing components count as 0, so
-/// pre-release suffixes are treated leniently rather than crashing the check.
+/// Compare two version strings (e.g. "0.2.0" vs "0.1.3"), returning true if
+/// `latest` is strictly newer.
+///
+/// The numeric core (`major.minor.patch…`, missing or non-numeric components
+/// count as 0) decides first. A pre-release suffix (`-rc.1`, `-beta`) is split
+/// off *before* the core is parsed — its own dots are not version components,
+/// which used to make `0.7.0-rc.1` read as `0.7.0.1` and outrank `0.7.0` — and
+/// only breaks a tie: for the same core a final release is newer than a
+/// pre-release of it, and never the other way round. Two pre-releases of the
+/// same core are treated as equal (no ordering of `rc.1` vs `rc.2` is claimed).
+/// Build metadata (`+…`) is ignored.
 fn is_newer(latest: &str, current: &str) -> bool {
-    fn parts(v: &str) -> Vec<u32> {
-        v.trim_start_matches('v')
+    /// `(numeric core, is a pre-release)`.
+    fn parts(v: &str) -> (Vec<u32>, bool) {
+        let v = v.trim().trim_start_matches('v');
+        let v = v.split('+').next().unwrap_or("");
+        let (core, pre_release) = match v.split_once('-') {
+            Some((core, _)) => (core, true),
+            None => (v, false),
+        };
+        let numbers = core
             .split('.')
             .map(|p| {
                 p.split(|c: char| !c.is_ascii_digit())
@@ -246,9 +292,10 @@ fn is_newer(latest: &str, current: &str) -> bool {
                     .parse()
                     .unwrap_or(0)
             })
-            .collect()
+            .collect();
+        (numbers, pre_release)
     }
-    let (l, c) = (parts(latest), parts(current));
+    let ((l, l_pre), (c, c_pre)) = (parts(latest), parts(current));
     for i in 0..l.len().max(c.len()) {
         let (a, b) = (
             l.get(i).copied().unwrap_or(0),
@@ -258,12 +305,43 @@ fn is_newer(latest: &str, current: &str) -> bool {
             return a > b;
         }
     }
-    false
+    // Same core: only "final over its own pre-release" is newer.
+    c_pre && !l_pre
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{body_bounded, is_newer, is_openable_url, strip_url_credentials};
+    use super::{
+        body_bounded, is_newer, is_openable_url, release_page_url, strip_url_credentials,
+        RELEASE_REPO,
+    };
+
+    /// The update link is the project's own release page or nothing else: a
+    /// link from the response body is used only when it points there.
+    #[test]
+    fn the_update_link_always_points_at_the_projects_releases() {
+        let latest = format!("https://github.com/{RELEASE_REPO}/releases/latest");
+        let tag = format!("https://github.com/{RELEASE_REPO}/releases/tag/v9.9.9");
+        assert_eq!(release_page_url(Some(&tag)), tag, "the release's own page");
+        assert_eq!(release_page_url(None), latest);
+
+        for foreign in [
+            "https://evil.example/download".to_owned(),
+            format!("https://github.com.evil.example/{RELEASE_REPO}/releases/tag/v1"),
+            format!("https://evil.example/https://github.com/{RELEASE_REPO}/releases/tag/v1"),
+            "https://github.com/someone-else/Rift/releases/tag/v1".to_owned(),
+            format!("http://github.com/{RELEASE_REPO}/releases/tag/v1"),
+            format!("https://github.com/{RELEASE_REPO}/releases/tag/v1\n--flag"),
+            "file:///etc/passwd".to_owned(),
+            String::new(),
+        ] {
+            assert_eq!(
+                release_page_url(Some(&foreign)),
+                latest,
+                "{foreign:?} must not be offered as the update link"
+            );
+        }
+    }
 
     /// A one-request loopback server answering with `body`, optionally
     /// declaring its `Content-Length` (without one the reply is EOF-delimited,
@@ -365,7 +443,25 @@ mod tests {
         assert!(!is_newer("0.1.0", "0.1.0"));
         assert!(!is_newer("0.1.0", "0.2.0"));
         assert!(!is_newer("0.1.0", "0.1.0")); // identical
-        assert!(!is_newer("0.1.0-rc1", "0.1.0")); // pre-release suffix -> 0
+        assert!(!is_newer("0.1.0-rc1", "0.1.0")); // a pre-release is not newer than its final
+                                                  // The suffix's own dots are not version components: `0.7.0-rc.1` used to
+                                                  // parse as 0.7.0.1 and outrank 0.7.0 in both directions.
+        assert!(!is_newer("0.7.0-rc.1", "0.7.0"));
+        assert!(!is_newer("0.7.0-beta.2", "0.7.0"));
+        assert!(
+            is_newer("0.7.0", "0.7.0-rc.1"),
+            "rc users are offered the final"
+        );
+        assert!(is_newer("v0.7.0", "0.7.0-rc.1"));
+        assert!(
+            !is_newer("0.7.0-rc.2", "0.7.0-rc.1"),
+            "no pre-release ordering is claimed"
+        );
+        // A pre-release of a higher core is still newer than an older final.
+        assert!(is_newer("0.8.0-rc.1", "0.7.0"));
+        assert!(!is_newer("0.7.0", "0.8.0-rc.1"));
+        // Build metadata is ignored.
+        assert!(!is_newer("0.7.0+build.5", "0.7.0"));
     }
 
     /// The scheme gate is what keeps a backend-driven `open_url` from being a

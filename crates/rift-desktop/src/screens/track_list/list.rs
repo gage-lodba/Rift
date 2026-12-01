@@ -62,7 +62,7 @@ impl Default for TrackListOpts<'_> {
 /// cost a text layout + interaction pass per row every frame.
 pub fn track_list(
     ui: &mut Ui,
-    state: &mut State,
+    state: &State,
     actions: &mut Vec<Action>,
     rect: Rect,
     tracks: &[Track],
@@ -143,8 +143,23 @@ pub fn track_list(
         if resp.download {
             actions.push(Action::DownloadTracks(vec![track.id.clone()]));
         }
+        // The accent check on a downloaded row removes the download (ui-spec
+        // §7.1.3) — unless a fully downloaded playlist pins the copy, in which
+        // case the click does nothing, like the menu's inert "Kept offline"
+        // entry. The pin lookup only runs on the click frame.
+        if resp.remove_download && !super::menu::is_pinned(state, track) {
+            actions.push(Action::RemoveDownloads(vec![track.id.clone()]));
+        }
         if resp.menu {
-            open_track_menu(ui, state, resp.kebab_rect, track, opts.playlist_id);
+            // A right-click opens the menu where the pointer is (as the sidebar
+            // rows do, ui-spec §6.2); the kebab opens it under itself.
+            let anchor = if resp.menu_at_pointer {
+                let (px, py) = ui.input().mouse_pos;
+                Rect::new(px, py, 0.0, 0.0)
+            } else {
+                resp.kebab_rect
+            };
+            open_track_menu(ui, state, anchor, track, opts.playlist_id);
         }
     }
     list_height(tracks.len())

@@ -340,6 +340,71 @@ fn artist_page_extracts_the_show_all_songs_playlist_id() {
     assert_eq!(playlist_id, "OLAK5uy_lNVBcjNtiCwq-n95uoxJ-Gd4vsfMkyZNs");
 }
 
+/// The thumbnail URLs a header lists under `key`.
+fn header_thumbnail_urls<'a>(header: &'a Value, key: &str) -> Vec<&'a str> {
+    header
+        .pointer(&format!(
+            "/{key}/musicThumbnailRenderer/thumbnail/thumbnails"
+        ))
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("the header has no {key} thumbnails"))
+        .iter()
+        .filter_map(|thumbnail| thumbnail.get("url").and_then(Value::as_str))
+        .collect()
+}
+
+/// A plain uploader's channel is not an artist, but its page must still open
+/// (B6).
+///
+/// `channel.json` is the page of a `MUSIC_PAGE_TYPE_USER_CHANNEL` — the kind
+/// of channel a user-uploaded row links to (this one is linked from a row in
+/// `search_tracks.json`). It is served with `musicVisualHeaderRenderer`, and
+/// `artist_page` used to accept only the artists' immersive header, so opening
+/// it failed with "could not parse artist page". There is little on it for a
+/// music player — and that is the other half of the assertion: its carousels
+/// are episodes, podcasts, videos and playlists, and none of them may be
+/// mistaken for a song or an album.
+#[test]
+fn a_user_channel_page_parses_from_its_visual_header() {
+    const CHANNEL_ID: &str = "UC6p2LoBqhyv0tqCQlafDJ7Q";
+    let doc = fixture("channel.json");
+    let header = doc
+        .pointer("/header/musicVisualHeaderRenderer")
+        .expect("the fixture must be a visual-header page, or this proves nothing");
+
+    let page = raw::artist_page(&doc, CHANNEL_ID).expect("a channel page must parse");
+    assert_eq!(page.id, CHANNEL_ID);
+    assert_eq!(page.name, "Afro House");
+    assert_eq!(page.subscribers, Some(21_700));
+    assert_eq!(
+        page.description, None,
+        "a channel header has no description"
+    );
+
+    // The image is drawn as a round avatar, and this header carries one next to
+    // a wide banner: the avatar is the one to take.
+    let avatars = header_thumbnail_urls(header, "foregroundThumbnail");
+    let banners = header_thumbnail_urls(header, "thumbnail");
+    assert!(
+        avatars.contains(&page.image.as_str()),
+        "expected one of the avatar sizes, got {}",
+        page.image
+    );
+    assert!(!banners.contains(&page.image.as_str()));
+    assert!(page.image.contains("w544-c-h544"), "{}", page.image);
+
+    // The page does have cards — they are just not catalog entries.
+    assert!(
+        serde_json::to_string(&doc)
+            .expect("fixture serialises")
+            .contains("musicTwoRowItemRenderer"),
+        "the fixture must carry carousel cards for the next assertions to mean anything"
+    );
+    assert!(page.tracks.is_empty(), "{:#?}", page.tracks);
+    assert!(page.albums.is_empty(), "{:#?}", page.albums);
+    assert_eq!(page.tracks_playlist_id, None);
+}
+
 // ---------------------------------------------------------------------------
 // Playlist
 // ---------------------------------------------------------------------------
@@ -374,6 +439,120 @@ fn playlist_page_parses_name_tracks_and_continuation() {
     let unique = ids.len();
     ids.dedup();
     assert_eq!(ids.len(), unique, "duplicate tracks in one page");
+}
+
+/// Where a playlist page lists its rows, and — when more remain — the element
+/// carrying the token for the next page (recorded live 2026-11-27).
+const SHELF_ELEMENTS: &str = "/contents/twoColumnBrowseResultsRenderer/secondaryContents\
+    /sectionListRenderer/contents/0/musicPlaylistShelfRenderer/contents";
+/// The same list in the response to a continuation token.
+const APPENDED_ELEMENTS: &str =
+    "/onResponseReceivedActions/0/appendContinuationItemsAction/continuationItems";
+/// The token inside a `continuationItemRenderer` element.
+const ELEMENT_TOKEN: &str =
+    "/continuationItemRenderer/continuationEndpoint/continuationCommand/token";
+/// The section list's own token: present on the same first page, and *not* the
+/// next page of tracks.
+const SECTION_LIST_TOKEN: &str = "/contents/twoColumnBrowseResultsRenderer/secondaryContents\
+    /sectionListRenderer/continuations/0/nextContinuationData/continuation";
+
+/// A string the fixture carries at `pointer`, read without going through the
+/// parser — so a test can say *which* of the document's tokens was returned.
+fn string_at<'a>(doc: &'a Value, pointer: &str) -> &'a str {
+    doc.pointer(pointer)
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("the fixture has no string at {pointer}"))
+}
+
+/// The regression guard for playlists longer than one page (B5).
+///
+/// `playlist_long.json` is the first page of a 246-track playlist. It carries
+/// two continuations: the shelf lists a `continuationItemRenderer` after its
+/// 100 rows, and the section list has a `nextContinuationData` of its own.
+/// Only the first continues the tracks — the second answers with no rows at
+/// all — and the parser used to read only the second, so every import stopped
+/// at 100 tracks without an error. Reading the shelf's token, in preference to
+/// the other one, is the whole fix; both halves fail this test.
+#[test]
+fn a_long_playlists_first_page_offers_the_shelf_continuation() {
+    let doc = fixture("playlist_long.json");
+    let page = raw::playlist_page(&doc);
+
+    assert_eq!(page.name.as_deref(), Some("Coding Challenges"));
+    assert_eq!(page.items_seen, 100);
+    assert_eq!(page.tracks.len(), 100);
+    assert_eq!(page.tracks[0].id, "17WoOqgXsRM");
+    assert_eq!(
+        page.tracks[0].title,
+        "Coding Challenge 1: Starfield Simulation"
+    );
+    assert_eq!(page.tracks[99].id, "N8Fabn1om2k");
+
+    // The shelf holds one element more than it has rows: the token carrier.
+    let elements = doc
+        .pointer(SHELF_ELEMENTS)
+        .and_then(Value::as_array)
+        .expect("the shelf's element list");
+    assert_eq!(elements.len(), 101, "100 rows and the continuation element");
+    let shelf_token = string_at(&elements[100], ELEMENT_TOKEN);
+    let section_list_token = string_at(&doc, SECTION_LIST_TOKEN);
+    assert_ne!(
+        shelf_token, section_list_token,
+        "the fixture must carry two different tokens, or this test proves nothing"
+    );
+
+    assert_eq!(
+        page.continuation.as_deref(),
+        Some(shelf_token),
+        "the token listed with the rows is the one that continues them"
+    );
+}
+
+/// The response to that token: no header, no `contents` — just the next rows,
+/// appended, and the token for the page after them in the same list.
+///
+/// `playlist_continuation.json` is the second page of the same playlist (a
+/// middle page: 100 more rows, 46 still to come). The rows used to be found
+/// only by the unknown-shape fallback and the token not at all, so even a walk
+/// that reached this page ended on it.
+#[test]
+fn a_playlist_continuation_response_yields_rows_and_the_next_token() {
+    let doc = fixture("playlist_continuation.json");
+    let page = raw::playlist_page(&doc);
+
+    assert_eq!(page.name, None, "a continuation page has no header");
+    assert_eq!(page.items_seen, 100);
+    assert_eq!(page.tracks.len(), 100);
+    assert_eq!(page.tracks[0].id, "Lo89NLmSgl0");
+    assert_eq!(
+        page.tracks[0].title,
+        "Coding Challenge #70: Nearest Neighbors Recommendation Engine - Part 2"
+    );
+    assert_eq!(page.tracks[0].artist, "The Coding Train");
+    assert_eq!(page.tracks[99].id, "pn2vlselv_g");
+
+    let elements = doc
+        .pointer(APPENDED_ELEMENTS)
+        .and_then(Value::as_array)
+        .expect("the appended element list");
+    assert_eq!(elements.len(), 101, "100 rows and the continuation element");
+    assert_eq!(
+        page.continuation.as_deref(),
+        Some(string_at(&elements[100], ELEMENT_TOKEN)),
+        "a middle page hands out the token for the page after it"
+    );
+
+    // It is the page after `playlist_long.json`: nothing is repeated, and the
+    // token moved on (an unchanged token is what ends the walk).
+    let first = raw::playlist_page(&fixture("playlist_long.json"));
+    for track in &page.tracks {
+        assert!(
+            !first.tracks.iter().any(|t| t.id == track.id),
+            "{} is on both pages",
+            track.id
+        );
+    }
+    assert_ne!(page.continuation, first.continuation);
 }
 
 // ---------------------------------------------------------------------------
@@ -413,4 +592,46 @@ fn track_credits_splits_artists_from_the_album() {
 #[test]
 fn track_credits_refuses_a_video_the_response_does_not_contain() {
     assert!(raw::track_credits(&fixture("next.json"), "not-in-this-queue").is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Fixture hygiene
+// ---------------------------------------------------------------------------
+
+/// Every committed fixture stays a *pruned* capture, not a raw response.
+///
+/// The fixtures are real responses, and a real response can carry things that
+/// must not be committed: a signed `googlevideo` stream URL or a
+/// `signatureCipher`, a visitor id, and the `responseContext` envelope the
+/// server reports the session in. `prune_fixture` keeps none of them, so one
+/// showing up means a raw dump (or a hand edit) was committed instead of its
+/// output. The player fixture has its own, stricter check next to the resolver;
+/// this one covers the whole directory, so a new fixture is covered by default.
+#[test]
+fn no_fixture_carries_signed_urls_or_session_data() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut checked = 0;
+    for entry in fs::read_dir(&dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display())) {
+        let path = entry.expect("a directory entry").path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let text = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("could not read {}: {e}", path.display()));
+        for needle in [
+            "googlevideo",
+            "signatureCipher",
+            "visitorData",
+            "X-Goog-Visitor-Id",
+            "responseContext",
+        ] {
+            assert!(
+                !text.contains(needle),
+                "{} must not contain {needle:?}",
+                path.display()
+            );
+        }
+        checked += 1;
+    }
+    assert!(checked > 0, "no fixtures found in {}", dir.display());
 }

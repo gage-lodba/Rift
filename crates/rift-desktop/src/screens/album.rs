@@ -42,13 +42,7 @@ fn meta_height(tracks: &[rift_types::Track]) -> f32 {
 
 /// Draw the album page at `area`.
 pub fn view(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, area: Rect, id: &str) {
-    // Move the page cache out of `State` for the frame: the cover request and
-    // the rows need `&mut State`, so borrowing `state.album_page` directly would
-    // conflict — and cloning the page (with every track) per frame would
-    // allocate on the hot path. It goes back before returning.
-    let page = state.album_page.take();
-    let Some(album) = page.as_ref().filter(|page| page.id == id) else {
-        state.album_page = page;
+    let Some(album) = state.album_page.as_ref().filter(|page| page.id == id) else {
         match state.page_error.as_deref() {
             Some(message) => {
                 pages::error_state(ui, actions, area.x, area.y, area.w, message);
@@ -80,8 +74,8 @@ pub fn view(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, area: Rec
     let sub_y = y + 6.0;
     let total: u32 = album.tracks.iter().filter_map(|t| t.duration).sum();
     let rest = format!(
-        " • {} songs • {}",
-        album.tracks.len(),
+        " • {} • {}",
+        crate::state::songs_label(album.tracks.len()),
         crate::state::fmt_total_duration(total)
     );
     let artist_style = cards::style_lh(13.0, Weight::Regular, theme.text_dim, 17.0);
@@ -160,7 +154,6 @@ pub fn view(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, area: Rec
             &opts,
         );
     }
-    state.album_page = page;
 }
 
 #[cfg(test)]

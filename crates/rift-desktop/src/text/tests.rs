@@ -57,6 +57,102 @@ fn measure_matches_layout_size() {
     assert_eq!(shaped.glyphs.len() as u32, char_count);
 }
 
+/// Characters the UI face does not cover (CJK, emoji) must still put ink on
+/// screen — the face's `.notdef` box — and measure exactly as they are drawn. A
+/// title in such a script used to shape to zero glyphs: an invisible gap.
+#[test]
+fn uncovered_characters_draw_a_placeholder_and_measure_consistently() {
+    let mut f = fonts();
+    let style = regular();
+    let text = "\u{65E5}\u{672C}\u{8A9E} \u{1F3B5}";
+    let shaped = f.layout(text, &style);
+    assert_eq!(
+        shaped.glyphs.len(),
+        4,
+        "one placeholder per uncovered character (the space draws nothing)"
+    );
+    assert!(shaped.glyphs.iter().all(|g| g.w > 0.0 && g.h > 0.0));
+    let measured = f.measure(text, &style);
+    assert!(
+        (measured.w - shaped.size.w).abs() < 0.01,
+        "{measured:?} != {:?}",
+        shaped.size
+    );
+    assert!((f.line_width(text, &style) - shaped.size.w).abs() < 0.01);
+}
+
+/// Fill the atlas completely at its maximum size (no glyph can be added).
+fn fill_atlas_at_max_size(f: &mut Fonts) {
+    while f.atlas.grow() {}
+    while f.atlas.allocate(500, 500).is_some() {}
+    while f.atlas.allocate(8, 8).is_some() {}
+    assert!(f.atlas.growth_pending(), "the atlas reports it is full");
+}
+
+/// A full atlas at the maximum size must not stay full: the next frame starts
+/// it over, and a glyph never seen before renders again. It used to be skipped
+/// for the rest of the session.
+#[test]
+fn a_full_atlas_at_max_size_is_emptied_at_the_next_frame() {
+    let mut f = fonts();
+    let style = regular();
+    f.begin_frame();
+    fill_atlas_at_max_size(&mut f);
+    assert!(
+        f.layout("A", &style).glyphs.is_empty(),
+        "nothing fits in a full atlas"
+    );
+
+    f.begin_frame();
+    let shaped = f.layout("A", &style);
+    assert_eq!(shaped.glyphs.len(), 1, "the reset made room");
+    let size = f.atlas.size();
+    assert_eq!(
+        size,
+        (atlas::MAX_SIZE, atlas::MAX_SIZE),
+        "same size, not a new atlas"
+    );
+    // The renderer is handed the whole emptied-and-refilled image once.
+    assert!(matches!(
+        f.take_atlas_update(1),
+        Some(crate::gfx::paint::TextureUpdate::Whole(_))
+    ));
+}
+
+/// A frame that needs more glyphs than the atlas can ever hold must not turn
+/// into a full reset (re-rasterise + 16 MiB upload) on every frame.
+#[test]
+fn atlas_resets_are_rate_limited() {
+    let mut f = fonts();
+    f.begin_frame();
+    fill_atlas_at_max_size(&mut f);
+    f.begin_frame(); // first reset
+    assert_eq!(
+        f.atlas.rebuild_count(),
+        2,
+        "one growth step, then one reset"
+    );
+
+    fill_atlas_at_max_size(&mut f);
+    f.begin_frame();
+    assert_eq!(
+        f.atlas.rebuild_count(),
+        2,
+        "no second reset inside the cooldown"
+    );
+
+    for _ in 0..super::ATLAS_RESET_COOLDOWN_FRAMES {
+        f.begin_frame();
+    }
+    fill_atlas_at_max_size(&mut f);
+    f.begin_frame();
+    assert_eq!(
+        f.atlas.rebuild_count(),
+        3,
+        "after the cooldown it may reset again"
+    );
+}
+
 #[test]
 fn empty_text_has_line_height() {
     let mut f = fonts();
@@ -315,6 +411,32 @@ fn ellipsize_truncates_and_fits() {
     // It cut on a char boundary of the original.
     let prefix = out.trim_end_matches('\u{2026}');
     assert!(text.starts_with(prefix));
+}
+
+/// The search must not give up when its midpoint lands inside a multi-byte
+/// character: everything that fits is kept, including a 4-byte character and
+/// what follows it.
+#[test]
+fn ellipsize_keeps_what_fits_around_multibyte_characters() {
+    let mut f = fonts();
+    let style = regular();
+    let text = "ab\u{1F600}cdefgh";
+    let ell = width_of(&mut f, "\u{2026}", &style);
+    for keep in ["ab\u{1F600}", "ab\u{1F600}c", "ab\u{1F600}cd"] {
+        // Exactly enough room for `keep` plus the ellipsis.
+        let max = width_of(&mut f, keep, &style) + ell + 0.01;
+        let out = f.ellipsize(text, &style, max);
+        assert_eq!(out, format!("{keep}\u{2026}"), "room for {keep:?}");
+    }
+    // Multi-byte characters throughout (2 and 3 bytes each, all in the UI
+    // face), so every midpoint can land inside one.
+    let accented = "\u{00E9}\u{20AC}\u{00F1}\u{20AC}\u{00FC}\u{20AC}\u{00E5}\u{20AC}";
+    let keep = "\u{00E9}\u{20AC}\u{00F1}\u{20AC}\u{00FC}";
+    let max = width_of(&mut f, keep, &style) + ell + 0.01;
+    assert_eq!(
+        f.ellipsize(accented, &style, max),
+        format!("{keep}\u{2026}")
+    );
 }
 
 #[test]

@@ -76,6 +76,10 @@ pub struct TrackRowResponse {
     pub like: bool,
     /// The kebab was clicked / right-click was on the row.
     pub menu: bool,
+    /// The menu request came from a right-click on the row: open it at the
+    /// pointer, like every other context menu, not under the kebab at the far
+    /// end of the row.
+    pub menu_at_pointer: bool,
     pub album: bool,
     /// Index (into `Track::artists`) of the clicked artist credit, if any.
     /// The caller resolves it to an artist id and navigates to the profile
@@ -122,7 +126,7 @@ struct ArtistHit {
 #[allow(clippy::too_many_arguments)]
 pub fn track_row(
     ui: &mut Ui,
-    state: &mut State,
+    state: &State,
     id: Id,
     rect: Rect,
     track: &rift_types::Track,
@@ -378,6 +382,7 @@ pub fn track_row(
         played: row_resp.clicked && !opts.unavailable,
         like: heart_resp.clicked,
         menu: kebab_resp.clicked || row_resp.secondary_clicked,
+        menu_at_pointer: row_resp.secondary_clicked && !kebab_resp.clicked,
         album: album_resp.clicked,
         artist: artist_hits
             .iter()

@@ -4,17 +4,304 @@ use rift_types::{PlaybackState, QueueSnapshot, RepeatMode, Track};
 
 use super::events::{audio_event_applies, AudioEventKind};
 use super::nav::{
-    anchor_playing, cancel_playback, cycle_repeat, handle_ended, pick_next, pick_prev,
-    seed_shuffle_anchor, toggle_shuffle, EndedOutcome,
+    cancel_playback, cycle_repeat, handle_ended, pick_next, pick_prev, release_pending_pick,
+    reserve_next, seed_shuffle_anchor, seek_position, toggle_shuffle, transport_step, EndedOutcome,
+    SeekTo, TransportIntent, TransportStep,
 };
 use super::playback::{
-    byline, commit_crossfade, crossfade_hold, crossfade_play_id, is_current_generation,
-    prepare_play_index, preseed_duration, should_arm_crossfade, CrossfadeHold,
+    byline, claim_play, commit_crossfade, crossfade_hold, crossfade_play_id, is_current_generation,
+    prepare_play_index, preseed_duration, should_arm_crossfade, should_skip_after_failure,
+    CrossfadeHold, MAX_CONSECUTIVE_FAILURES,
 };
 use super::queue::{
     append_tracks, insert_next, move_in_queue, remove_from_queue, AddOutcome, RemoveOutcome,
 };
-use super::state::{load_snapshot, session_changed, PlayerCore};
+use super::state::{load_snapshot, session_changed, PlayerCore, PrefetchSlot};
+
+/// The bytes a deferred crossfade kept are handed to the start of that same
+/// track and to nothing else, and never outlive the next start.
+#[test]
+fn kept_prefetch_bytes_go_to_the_next_start_of_that_track_only() {
+    let mut slot = PrefetchSlot::default();
+    assert_eq!(slot.take_for("a"), None, "nothing kept, nothing to use");
+
+    slot.keep("a", vec![1, 2, 3], 180.0);
+    assert_eq!(slot.take_for("a"), Some((vec![1, 2, 3], 180.0)));
+    assert_eq!(slot.take_for("a"), None, "used once");
+
+    // A start of another track drops the kept bytes: they are no longer next.
+    slot.keep("a", vec![1], 1.0);
+    assert_eq!(slot.take_for("b"), None);
+    assert_eq!(slot.take_for("a"), None, "and they are gone, not waiting");
+
+    // A newer prefetch replaces an older one.
+    slot.keep("a", vec![1], 1.0);
+    slot.keep("b", vec![2], 2.0);
+    assert_eq!(slot.take_for("b"), Some((vec![2], 2.0)));
+
+    // Stopping drops them.
+    slot.keep("a", vec![1], 1.0);
+    slot.clear();
+    assert_eq!(slot.take_for("a"), None);
+}
+
+/// A NaN seek is ignored and everything else lands inside the track, whether
+/// the target is absolute (the seek bar, an OS "set position") or relative to
+/// the current position (an OS "seek by", fast-forward, rewind).
+#[test]
+fn a_seek_lands_inside_the_track_or_not_at_all() {
+    let abs = |target: f64, duration: f64| seek_position(SeekTo::Absolute(target), 50.0, duration);
+    assert_eq!(abs(f64::NAN, 100.0), None);
+    assert_eq!(abs(-5.0, 100.0), Some(0.0));
+    assert_eq!(abs(500.0, 100.0), Some(100.0));
+    assert_eq!(abs(f64::INFINITY, 100.0), Some(100.0));
+    assert_eq!(abs(f64::NEG_INFINITY, 100.0), Some(0.0));
+    assert_eq!(abs(42.5, 100.0), Some(42.5));
+    // A not-yet-known (or nonsensical) duration still yields a finite position.
+    assert_eq!(abs(3.0, 0.0), Some(0.0));
+    assert_eq!(abs(3.0, -1.0), Some(0.0));
+
+    let rel = |offset: f64, position: f64| seek_position(SeekTo::Relative(offset), position, 100.0);
+    assert_eq!(rel(10.0, 50.0), Some(60.0));
+    assert_eq!(rel(-10.0, 50.0), Some(40.0));
+    assert_eq!(
+        rel(-10.0, 4.0),
+        Some(0.0),
+        "rewinding past the start stops at 0"
+    );
+    assert_eq!(rel(10.0, 95.0), Some(100.0), "and past the end at the end");
+    assert_eq!(rel(f64::NAN, 50.0), None);
+}
+
+/// The reported bug: a crossfade prefetch reserves its pick in the shuffle
+/// history, and a pin dropped without playing (here: the repeat mode changed in
+/// the last seconds of the song) left that reservation behind. The cycle then
+/// counted a track that never played and skipped it until the next cycle.
+#[test]
+fn a_dropped_crossfade_pick_goes_back_into_the_shuffle_cycle() {
+    let mut core = shuffled_core(4, 0);
+    core.state = PlaybackState::Playing;
+    let pick = reserve_next(&mut core).expect("a pick");
+    assert_eq!(
+        core.shuffle_history,
+        [0, pick],
+        "reserved as if it had played"
+    );
+    assert_eq!(core.shuffle_cursor, 1);
+
+    cycle_repeat(&mut core); // Off -> All: drops the pin
+    assert_eq!(core.pending_next, None);
+    assert_eq!(core.shuffle_history, [0], "the reservation is undone");
+    assert_eq!(
+        core.shuffle_cursor, 0,
+        "the cursor is back on the playing track"
+    );
+
+    // Every other track — the released pick included — still plays this cycle.
+    let mut rest = skip_forward(&mut core, 3);
+    rest.sort();
+    assert_eq!(rest, ["1", "2", "3"]);
+}
+
+/// A reservation that only stepped the cursor forward onto an older entry
+/// (Next after Previous) must not remove that entry when it is released: the
+/// track did play this cycle, and Next still has to replay forward into it.
+#[test]
+fn releasing_a_replayed_reservation_keeps_the_entry_it_stepped_onto() {
+    let mut core = shuffled_core(4, 0);
+    core.state = PlaybackState::Playing;
+    // 0 then 2 played; Previous walked back to 0.
+    core.shuffle_history = vec![0, 2];
+    core.shuffle_cursor = 0;
+
+    assert_eq!(reserve_next(&mut core), Some(2), "replays forward");
+    assert!(!core.pending_next_appended);
+    release_pending_pick(&mut core);
+
+    assert_eq!(core.shuffle_history, [0, 2], "2 really played; it stays");
+    assert_eq!(core.shuffle_cursor, 0);
+    assert_eq!(
+        pick_next(&mut core, true),
+        Some(2),
+        "Next still returns to it"
+    );
+}
+
+/// Previous while a crossfade pick is reserved steps back from the track that
+/// is *playing*. The cursor sat on the reservation, so it used to step "back"
+/// onto the current track and restart it.
+#[test]
+fn previous_with_a_reserved_pick_goes_to_the_track_before_the_playing_one() {
+    let mut core = shuffled_core(5, 3);
+    core.state = PlaybackState::Playing;
+    core.shuffle_history = vec![3, 1];
+    core.shuffle_cursor = 1;
+    core.current = Some(1);
+    core.position = 1.0; // near the start: Previous means "the one before"
+    let pick = reserve_next(&mut core).expect("a pick");
+    assert_eq!(core.shuffle_history, [3, 1, pick]);
+
+    assert_eq!(pick_prev(&mut core), Some(3));
+    assert_eq!(core.pending_next, None, "the reservation is released");
+    assert_eq!(
+        core.shuffle_history,
+        [3, 1],
+        "and its pick is back in the pool"
+    );
+    assert_eq!(core.shuffle_cursor, 0);
+}
+
+/// A direct jump while a pick is reserved appends the jump target after the
+/// playing track. The reserved pick must not be sealed into the played set
+/// behind it.
+#[test]
+fn a_jump_with_a_reserved_pick_does_not_mark_the_pick_as_played() {
+    let mut core = shuffled_core(5, 0);
+    core.state = PlaybackState::Playing;
+    let pick = reserve_next(&mut core).expect("a pick");
+    let target = (1..5).find(|i| *i != pick).expect("another track");
+
+    prepare_play_index(&mut core, target, None).expect("a valid jump");
+
+    assert_eq!(core.shuffle_history, [0, target]);
+    assert_eq!(core.shuffle_cursor, 1);
+    assert!(
+        !core.shuffle_history.contains(&pick),
+        "the pick can still be drawn"
+    );
+
+    // Jumping to the reserved pick itself simply plays it.
+    let mut core = shuffled_core(5, 0);
+    core.state = PlaybackState::Playing;
+    let pick = reserve_next(&mut core).expect("a pick");
+    prepare_play_index(&mut core, pick, None).expect("a valid jump");
+    assert_eq!(core.shuffle_history, [0, pick]);
+    assert_eq!(core.shuffle_cursor, 1);
+    assert_eq!(core.current, Some(pick));
+}
+
+/// Queue edits drop the pin because indices move; the pick is released first,
+/// while its history entry still carries the index it was reserved under.
+#[test]
+fn a_queue_edit_hands_the_reserved_pick_back_before_renumbering() {
+    // Remove a track that is neither playing nor reserved.
+    let mut core = shuffled_core(5, 0);
+    core.state = PlaybackState::Playing;
+    let pick = reserve_next(&mut core).expect("a pick");
+    let pick_id = core.queue[pick].id.clone();
+    let victim = (1..5).find(|i| *i != pick).expect("another track");
+    remove_from_queue(&mut core, victim);
+    assert_eq!(core.pending_next, None);
+    assert_eq!(
+        core.shuffle_history,
+        [0],
+        "only the playing track has played"
+    );
+    assert_eq!(core.shuffle_cursor, 0);
+    assert!(
+        core.queue.iter().any(|t| t.id == pick_id),
+        "the pick is still queued"
+    );
+
+    // "Play next" puts something else after the playing track.
+    let mut core = shuffled_core(4, 0);
+    core.state = PlaybackState::Playing;
+    reserve_next(&mut core).expect("a pick");
+    insert_next(&mut core, vec![dummy_track(99)]);
+    assert_eq!(core.pending_next, None);
+    assert_eq!(core.shuffle_history, [0]);
+
+    // A move renumbers everything it steps over.
+    let mut core = shuffled_core(4, 0);
+    core.state = PlaybackState::Playing;
+    reserve_next(&mut core).expect("a pick");
+    assert!(move_in_queue(&mut core, 3, 1));
+    assert_eq!(core.pending_next, None);
+    assert_eq!(core.shuffle_history, [0]);
+    assert_eq!(core.shuffle_cursor, 0);
+}
+
+/// Stop releases the reservation too, and a release is a no-op when there is
+/// nothing to undo: shuffle off, no pin, or a history that was rewritten since.
+#[test]
+fn releasing_only_undoes_a_reservation_that_is_still_in_place() {
+    let mut core = shuffled_core(4, 0);
+    core.state = PlaybackState::Playing;
+    reserve_next(&mut core).expect("a pick");
+    cancel_playback(&mut core);
+    assert_eq!(core.shuffle_history, [0]);
+    assert_eq!(core.shuffle_cursor, 0);
+
+    // No pin: nothing changes.
+    let mut core = shuffled_core(4, 0);
+    core.shuffle_history = vec![0, 2];
+    core.shuffle_cursor = 1;
+    core.current = Some(2);
+    release_pending_pick(&mut core);
+    assert_eq!(
+        (core.shuffle_history.clone(), core.shuffle_cursor),
+        (vec![0, 2], 1)
+    );
+
+    // Shuffle off: the pin is dropped and there is no cycle to touch.
+    let mut core = queue_core(4, Some(0));
+    core.state = PlaybackState::Playing;
+    assert_eq!(reserve_next(&mut core), Some(1));
+    release_pending_pick(&mut core);
+    assert_eq!(core.pending_next, None);
+    assert!(core.shuffle_history.is_empty());
+
+    // A pin whose reservation is no longer where it was left is only cleared.
+    let mut core = shuffled_core(4, 0);
+    core.shuffle_history = vec![0, 2, 3];
+    core.shuffle_cursor = 2;
+    core.current = Some(0); // not the entry before the cursor
+    core.pending_next = Some(3);
+    core.pending_next_appended = true;
+    release_pending_pick(&mut core);
+    assert_eq!(core.pending_next, None);
+    assert_eq!(
+        (core.shuffle_history.clone(), core.shuffle_cursor),
+        (vec![0, 2, 3], 2)
+    );
+}
+
+/// Removing the current track while paused selects the replacement silently —
+/// nothing runs `play_index` for it — so the removal itself must put it in the
+/// played set, or Next could draw the track that is already current.
+#[test]
+fn a_silently_selected_replacement_joins_the_shuffle_cycle() {
+    let mut core = shuffled_core(4, 1);
+    core.state = PlaybackState::Paused;
+    let outcome = remove_from_queue(&mut core, 1);
+    assert!(matches!(outcome, RemoveOutcome::SelectIndex(1)));
+    assert_eq!(core.current, Some(1));
+    assert_eq!(core.shuffle_history, [1], "the replacement is anchored");
+    assert_eq!(core.shuffle_cursor, 0);
+    // The draw pool is everything outside the history, so with the replacement
+    // in it Next can only pick one of the other two tracks.
+    let next = pick_next(&mut core, true).expect("a next track");
+    assert_ne!(
+        next, 1,
+        "Next never redraws the track that is already current"
+    );
+}
+
+/// A crossfade target that failed to decode stays marked as played (so the
+/// cycle does not draw the broken track again a moment later), which leaves
+/// the cursor ahead of the playing track. Previous must still step back from
+/// the track that is playing.
+#[test]
+fn previous_steps_back_from_the_playing_track_even_when_the_cursor_is_ahead() {
+    let mut core = shuffled_core(5, 0);
+    core.state = PlaybackState::Playing;
+    core.shuffle_history = vec![4, 2, 3]; // 3 = the failed, still-reserved pick
+    core.shuffle_cursor = 2;
+    core.current = Some(2);
+    core.position = 0.5;
+    assert_eq!(pick_prev(&mut core), Some(4));
+    assert_eq!(core.shuffle_cursor, 0);
+}
 
 /// An end that raced a pause must stop at the end: advancing would play the
 /// next track while the user asked for silence, and ignoring it leaves a silent
@@ -64,6 +351,69 @@ fn a_playing_end_advances_the_queue() {
         ..PlayerCore::default()
     };
     assert_eq!(handle_ended(&mut core, 1), EndedOutcome::Advance(Some(1)));
+}
+
+/// The OS's discrete Play/Pause commands are idempotent: a `Pause` while
+/// already paused (or stopped) must not resume, and a `Play` while playing must
+/// not pause. Only `Toggle` flips.
+#[test]
+fn discrete_play_and_pause_never_flip_the_transport() {
+    use PlaybackState::{Loading, Paused, Playing, Stopped};
+    use TransportIntent::{Pause, Play, Toggle};
+    for (state, intent, step) in [
+        (Playing, Toggle, TransportStep::Pause),
+        (Paused, Toggle, TransportStep::Resume),
+        (Stopped, Toggle, TransportStep::Replay),
+        (Loading, Toggle, TransportStep::CancelLoad),
+        (Playing, Pause, TransportStep::Pause),
+        (Paused, Pause, TransportStep::None),
+        (Stopped, Pause, TransportStep::None),
+        (Loading, Pause, TransportStep::CancelLoad),
+        (Playing, Play, TransportStep::None),
+        (Paused, Play, TransportStep::Resume),
+        (Stopped, Play, TransportStep::Replay),
+        (Loading, Play, TransportStep::None),
+    ] {
+        assert_eq!(
+            transport_step(state, intent),
+            step,
+            "{state:?} + {intent:?}"
+        );
+    }
+}
+
+/// A long queue must not turn one outage into a skip storm: the automatic
+/// skips stop after a small fixed number of consecutive failures.
+#[test]
+fn consecutive_failures_stop_after_a_small_budget_on_a_long_queue() {
+    let mut core = queue_core(1000, Some(0));
+    let mut skips = 0;
+    while should_skip_after_failure(&mut core) {
+        skips += 1;
+        assert!(skips < 1000, "the budget must not be the queue length");
+    }
+    assert_eq!(skips, MAX_CONSECUTIVE_FAILURES - 1);
+}
+
+/// A short queue keeps its own length as the budget (never more skips than
+/// there are other tracks), and a single-track queue stops at once.
+#[test]
+fn a_short_queue_still_stops_after_one_pass() {
+    let mut core = queue_core(3, Some(0));
+    assert!(should_skip_after_failure(&mut core));
+    assert!(should_skip_after_failure(&mut core));
+    assert!(!should_skip_after_failure(&mut core));
+    let mut single = queue_core(1, Some(0));
+    assert!(!should_skip_after_failure(&mut single));
+}
+
+/// Under repeat-one the automatic "next" is the same track, so a failure stops
+/// instead of refetching the broken track over and over.
+#[test]
+fn a_failure_under_repeat_one_stops_instead_of_retrying_the_same_track() {
+    let mut core = queue_core(50, Some(7));
+    core.repeat = RepeatMode::One;
+    assert!(!should_skip_after_failure(&mut core));
 }
 
 fn dummy_track(i: usize) -> Track {
@@ -562,6 +912,7 @@ fn remove_after_current_keeps_current() {
 #[test]
 fn remove_current_plays_the_one_that_took_its_slot() {
     let mut core = queue_core(5, Some(2));
+    core.state = PlaybackState::Playing;
     assert!(matches!(
         remove_from_queue(&mut core, 2),
         RemoveOutcome::PlayIndex(2)
@@ -577,6 +928,7 @@ fn remove_current_plays_the_one_that_took_its_slot() {
 #[test]
 fn remove_current_at_end_clamps_to_new_last() {
     let mut core = queue_core(3, Some(2));
+    core.state = PlaybackState::Loading;
     assert!(matches!(
         remove_from_queue(&mut core, 2),
         RemoveOutcome::PlayIndex(1)
@@ -586,6 +938,25 @@ fn remove_current_at_end_clamps_to_new_last() {
         Some(1),
         "`current` is clamped with the queue, never left out of range"
     );
+}
+
+/// Removing a row is not a request for sound: with the transport paused or
+/// stopped (a restored session, a paused track) the replacement only becomes
+/// current.
+#[test]
+fn remove_current_while_silent_selects_without_playing() {
+    for state in [PlaybackState::Paused, PlaybackState::Stopped] {
+        let mut core = queue_core(5, Some(2));
+        core.state = state;
+        assert!(
+            matches!(
+                remove_from_queue(&mut core, 2),
+                RemoveOutcome::SelectIndex(2)
+            ),
+            "{state:?} must not start playback"
+        );
+        assert_eq!(core.current, Some(2));
+    }
 }
 
 #[test]
@@ -664,6 +1035,93 @@ fn insert_next_places_after_current() {
         core.shuffle_history,
         vec![0, 1],
         "the insertion is after both played entries, so neither moved"
+    );
+}
+
+/// "Play next" on a track that is already somewhere in the queue moves it to
+/// right behind the playing one. It used to be dropped as a duplicate, so the
+/// menu entry did nothing at all for a queued track.
+#[test]
+fn play_next_moves_an_already_queued_track_behind_the_playing_one() {
+    // From further down the queue.
+    let mut core = queue_core(5, Some(1));
+    let outcome = insert_next(&mut core, vec![dummy_track(4)]);
+    assert!(matches!(outcome, AddOutcome::EmitOnly));
+    assert_eq!(ids(&core), vec!["0", "1", "4", "2", "3"]);
+    assert_eq!(core.current, Some(1));
+
+    // From in front of the playing track: the playing track shifts down and
+    // is still the one that is current.
+    let mut core = queue_core(4, Some(2));
+    insert_next(&mut core, vec![dummy_track(0)]);
+    assert_eq!(ids(&core), vec!["1", "2", "0", "3"]);
+    assert_eq!(core.current, Some(1), "still on track \"2\"");
+
+    // Already next: nothing moves.
+    let mut core = queue_core(3, Some(0));
+    insert_next(&mut core, vec![dummy_track(1)]);
+    assert_eq!(ids(&core), vec!["0", "1", "2"]);
+
+    // The playing track itself is left where it is.
+    let mut core = queue_core(3, Some(1));
+    insert_next(&mut core, vec![dummy_track(1)]);
+    assert_eq!(ids(&core), vec!["0", "1", "2"]);
+    assert_eq!(core.current, Some(1));
+}
+
+/// Several tracks keep the order they were given in, whether each one is new,
+/// queued behind or queued in front — and a track named twice lands once.
+#[test]
+fn play_next_keeps_the_requested_order_for_new_and_queued_tracks() {
+    let mut core = queue_core(5, Some(2)); // playing "2"
+    insert_next(
+        &mut core,
+        vec![
+            dummy_track(4), // queued behind
+            dummy_track(9), // new
+            dummy_track(0), // queued in front
+            dummy_track(9), // named twice
+            dummy_track(2), // the playing track
+        ],
+    );
+    assert_eq!(ids(&core), vec!["1", "2", "4", "9", "0", "3"]);
+    assert_eq!(core.queue[core.current.unwrap()].id, "2");
+    let mut unique = ids(&core);
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), core.queue.len(), "no track is queued twice");
+}
+
+/// A moved track keeps its place in the shuffle cycle: one that already played
+/// is not played again, one that had not is still to come, and Previous still
+/// walks back to what actually played.
+#[test]
+fn play_next_on_a_queued_track_keeps_the_shuffle_history() {
+    let mut core = queue_core(5, Some(2));
+    core.shuffle = true;
+    core.shuffle_history = vec![4, 0, 2]; // played "4", "0", now "2"
+    core.shuffle_cursor = 2;
+    let played_before: Vec<String> = core
+        .shuffle_history
+        .iter()
+        .map(|i| core.queue[*i].id.clone())
+        .collect();
+
+    insert_next(&mut core, vec![dummy_track(4), dummy_track(3)]);
+
+    assert_eq!(ids(&core), vec!["0", "1", "2", "4", "3"]);
+    let played_after: Vec<String> = core
+        .shuffle_history
+        .iter()
+        .map(|i| core.queue[*i].id.clone())
+        .collect();
+    assert_eq!(
+        played_after, played_before,
+        "the same tracks, in the same order"
+    );
+    assert_eq!(
+        core.queue[core.shuffle_history[core.shuffle_cursor]].id, "2",
+        "the cursor still names the playing track"
     );
 }
 
@@ -758,6 +1216,7 @@ fn removing_the_playing_track_replaces_it_without_restarting_the_cycle() {
     core.shuffle = true;
     core.shuffle_history = vec![0, 2, 4];
     core.shuffle_cursor = 2;
+    core.state = PlaybackState::Playing;
     let RemoveOutcome::PlayIndex(i) = remove_from_queue(&mut core, 4) else {
         panic!("removing the playing track must name a replacement");
     };
@@ -780,6 +1239,7 @@ fn removing_the_last_playing_track_replays_from_its_place_in_the_order() {
     core.shuffle = true;
     core.shuffle_history = vec![0, 4, 1, 5];
     core.shuffle_cursor = 3;
+    core.state = PlaybackState::Playing;
     let RemoveOutcome::PlayIndex(i) = remove_from_queue(&mut core, 5) else {
         panic!("removing the playing track must name a replacement");
     };
@@ -1058,22 +1518,21 @@ impl Rng {
 /// The fetch/decode that follows is modelled as succeeding (`Playing`), since
 /// only the queue bookkeeping is under test here.
 fn start_like(core: &mut PlayerCore, index: usize) {
-    core.current = Some(index);
-    core.generation += 2;
-    core.pending_next = None;
-    core.state = PlaybackState::Playing;
-    core.position = 0.0;
+    // The real claim (`start_playback`'s under-lock half), so the model follows
+    // the code instead of a copy of it; the fetch + decode that then commit
+    // `Playing` are collapsed into the assignment.
+    if claim_play(core, index).is_some() {
+        core.state = PlaybackState::Playing;
+    }
 }
 
 /// `play_index` as the commands run it: an out-of-range jump is ignored, a real
-/// one clears the failure budget, anchors the cycle under shuffle, and starts.
+/// one clears the failure budget, hands a reserved crossfade pick back, anchors
+/// the cycle under shuffle, and starts. The real under-lock half again.
 fn jump_like(core: &mut PlayerCore, index: usize) {
-    if index >= core.queue.len() {
-        return;
+    if prepare_play_index(core, index, None).is_some() {
+        core.state = PlaybackState::Playing;
     }
-    core.failures = 0;
-    anchor_playing(core, index);
-    start_like(core, index);
 }
 
 /// One to three tracks, occasionally reusing an id that is already queued so the
@@ -1101,9 +1560,9 @@ struct Step {
     /// A queue *edit*: the operations that must not lose the played set (M10).
     edit: bool,
     /// The command ended by making a specific track current through an anchored
-    /// path (a jump, a Next/auto-advance, a committed crossfade, a shuffle
-    /// toggle), so the cursor must name it afterwards. A prefetch is not one of
-    /// these: it deliberately runs the cycle ahead of playback.
+    /// path (a jump, a Next/auto-advance, a Previous, a committed crossfade, a
+    /// shuffle toggle), so the cursor must name it afterwards. A prefetch is not
+    /// one of these: it deliberately runs the cycle one entry ahead of playback.
     settles: bool,
 }
 
@@ -1121,7 +1580,7 @@ impl Step {
 /// function, then perform the state updates its caller performs (`play_index`,
 /// `play_next`, `queue_remove`, `queue_clear`, `play_tracks`, …).
 fn apply_random_step(core: &mut PlayerCore, rng: &mut Rng, next_id: &mut usize) -> Step {
-    match rng.below(13) {
+    match rng.below(14) {
         0 => {
             let index = rng.below(core.queue.len() + 2);
             jump_like(core, index);
@@ -1156,15 +1615,15 @@ fn apply_random_step(core: &mut PlayerCore, rng: &mut Rng, next_id: &mut usize) 
         }
         2 => {
             // A Previous pressed part-way through restarts the track instead of
-            // stepping back (`pick_prev` reads `position`), and a restart can
-            // leave the cursor on a reservation the prefetch made — see the
-            // cursor note in `assert_bookkeeping` — so this step does not
-            // promise the strong form.
+            // stepping back (`pick_prev` reads `position`). Either way it hands
+            // a reserved crossfade pick back first, so the cursor ends on the
+            // track it returns.
             core.position = if rng.chance(3) { 5.0 } else { 0.0 };
-            if let Some(i) = pick_prev(core) {
+            let picked = pick_prev(core);
+            if let Some(i) = picked {
                 start_like(core, i);
             }
-            Step::new("play_prev".to_owned(), false, false)
+            Step::new("play_prev".to_owned(), false, picked.is_some())
         }
         3 => {
             let index = rng.below(core.queue.len() + 2);
@@ -1178,6 +1637,9 @@ fn apply_random_step(core: &mut PlayerCore, rng: &mut Rng, next_id: &mut usize) 
                     core.state = PlaybackState::Stopped;
                     core.position = 0.0;
                 }
+                // The silent replacement: the command stops the transport and
+                // leaves `current` on the track that took the slot.
+                RemoveOutcome::SelectIndex(_) => cancel_playback(core),
                 RemoveOutcome::None | RemoveOutcome::EmitOnly => {}
             }
             Step::new(format!("remove({index})"), true, settles)
@@ -1226,9 +1688,7 @@ fn apply_random_step(core: &mut PlayerCore, rng: &mut Rng, next_id: &mut usize) 
             // change this transition. This is the one command that legitimately
             // leaves the cursor ahead of the playing track.
             if core.pending_next.is_none() && core.repeat != RepeatMode::One {
-                if let Some(next) = pick_next(core, false) {
-                    core.pending_next = Some(next);
-                }
+                reserve_next(core);
             }
             Step::new("prefetch_crossfade".to_owned(), false, false)
         }
@@ -1253,6 +1713,17 @@ fn apply_random_step(core: &mut PlayerCore, rng: &mut Rng, next_id: &mut usize) 
             core.state = PlaybackState::Stopped;
             core.position = 0.0;
             Step::new("queue_clear".to_owned(), false, false)
+        }
+        12 => {
+            // Pause / resume: no bookkeeping of its own, but it is what makes a
+            // removal of the current track take the silent `SelectIndex` path
+            // instead of starting the replacement.
+            core.state = match core.state {
+                PlaybackState::Playing => PlaybackState::Paused,
+                PlaybackState::Paused => PlaybackState::Playing,
+                other => other,
+            };
+            Step::new("toggle_pause".to_owned(), false, false)
         }
         _ => {
             // `play_tracks`: a new queue starts a fresh cycle, then plays the
@@ -1280,10 +1751,17 @@ fn apply_random_step(core: &mut PlayerCore, rng: &mut Rng, next_id: &mut usize) 
     }
 }
 
-/// The ids the history names, in order: the cycle's played set.
+/// The ids the history names, in order: the cycle's played set. A pick a
+/// crossfade prefetch appended and still holds is left out — it is reserved,
+/// not played, and an edit hands it back to the draw pool on purpose.
 fn played_ids(core: &PlayerCore) -> Vec<String> {
+    let reserved = core
+        .pending_next
+        .filter(|_| core.pending_next_appended)
+        .filter(|pick| core.shuffle_history.last() == Some(pick));
     core.shuffle_history
         .iter()
+        .filter(|i| Some(**i) != reserved)
         .map(|i| core.queue[*i].id.clone())
         .collect()
 }
@@ -1349,17 +1827,41 @@ fn assert_bookkeeping(core: &PlayerCore, seed: u64, step: usize, what: &str) {
             // The playing track must be in the played set. The draw pool is
             // "every index not in the history", so a current track missing from
             // it can be drawn again — Next would restart the track already
-            // playing. The cursor is deliberately *not* asserted to name it:
-            // a prefetch advances the cursor onto the track it reserves while
-            // the previous one is still playing (that is what makes the pick
-            // reusable), and a pick dropped without playing leaves the cursor on
-            // that track — which then waits for the next cycle — rather than
-            // walking it back.
-            Some(cur) => assert!(
-                core.shuffle_history.contains(&cur),
-                "{at}: the playing track {cur} is not in the played set {:?}, so Next can redraw it",
-                core.shuffle_history
-            ),
+            // playing.
+            Some(cur) => {
+                assert!(
+                    core.shuffle_history.contains(&cur),
+                    "{at}: the playing track {cur} is not in the played set {:?}, so Next can redraw it",
+                    core.shuffle_history
+                );
+                // And the cursor names it, with exactly one exception: while a
+                // prefetch holds a pick, the cursor is on that reservation (that
+                // is what makes the pick reusable) and the playing track is the
+                // entry right before it. A pick dropped without playing is
+                // handed back — the cursor returns to the playing track — so
+                // nothing leaves the cursor ahead once the pin is gone.
+                match core.pending_next {
+                    None => assert_eq!(
+                        core.shuffle_history.get(core.shuffle_cursor),
+                        Some(&cur),
+                        "{at}: no pick is reserved, so the cursor must name the current track {cur} (history {:?}, cursor {})",
+                        core.shuffle_history,
+                        core.shuffle_cursor
+                    ),
+                    Some(pending) if pending != cur => assert_eq!(
+                        core.shuffle_cursor
+                            .checked_sub(1)
+                            .and_then(|before| core.shuffle_history.get(before)),
+                        Some(&cur),
+                        "{at}: the reserved pick {pending} must directly follow the current track {cur} (history {:?}, cursor {})",
+                        core.shuffle_history,
+                        core.shuffle_cursor
+                    ),
+                    // A one-track queue under repeat-all "reserves" the track
+                    // that is already playing; the cursor names it either way.
+                    Some(_) => {}
+                }
+            }
             None => assert!(
                 core.shuffle_history.is_empty(),
                 "{at}: nothing is playing but the history still holds {:?}",
@@ -1385,11 +1887,11 @@ fn assert_bookkeeping(core: &PlayerCore, seed: u64, step: usize, what: &str) {
 
 /// The strong form of the cursor invariant, asserted where it *must* hold: a
 /// command that makes a new track current through an anchored path — a jump, a
-/// Next/auto-advance, a committed crossfade, a shuffle toggle — has to leave the
-/// cursor naming that track. It deliberately does not hold between a prefetch
-/// and the command that plays the reserved pick, nor after a Previous restarts a
-/// track whose cycle the prefetch had already run ahead of; see the note in
-/// `assert_bookkeeping` for exactly which states are permitted.
+/// Next/auto-advance, a Previous, a committed crossfade, a shuffle toggle — has
+/// to leave the cursor naming that track, with no pick reserved. It does not
+/// hold between a prefetch and the command that plays or releases the reserved
+/// pick; see the note in `assert_bookkeeping` for exactly what is permitted
+/// then.
 fn assert_cursor_names_current(core: &PlayerCore, seed: u64, step: usize, what: &str) {
     if !core.shuffle {
         return;
@@ -1450,6 +1952,7 @@ fn assert_cycle_is_sound(core: &mut PlayerCore, seed: u64, step: usize, what: &s
         core.shuffle_history.clone(),
         core.shuffle_cursor,
         core.pending_next,
+        core.pending_next_appended,
     );
     core.repeat = RepeatMode::Off;
     let entered_on = core.current;
@@ -1487,12 +1990,13 @@ fn assert_cycle_is_sound(core: &mut PlayerCore, seed: u64, step: usize, what: &s
         core.queue.len(),
         "{at}: a completed cycle must have played every track once"
     );
-    let (current, repeat, history, cursor, pending) = saved;
+    let (current, repeat, history, cursor, pending, appended) = saved;
     core.current = current;
     core.repeat = repeat;
     core.shuffle_history = history;
     core.shuffle_cursor = cursor;
     core.pending_next = pending;
+    core.pending_next_appended = appended;
 }
 
 /// The sequence test. Seeds are fixed; each failure message names the seed, the

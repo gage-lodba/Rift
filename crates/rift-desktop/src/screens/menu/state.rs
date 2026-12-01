@@ -252,23 +252,45 @@ pub fn layer(ui: &mut Ui, actions: &mut Vec<Action>) -> bool {
                             toggle = Some(if expanded { None } else { Some(idx) });
                         }
                         if expanded {
-                            for (oi, (option_label, action)) in
-                                options.iter().enumerate().take(SUBMENU_MAX_VISIBLE)
-                            {
-                                let r = col.fixed(MENU_ITEM_HEIGHT);
-                                let resp = ui.menu_item_with_id(
-                                    r,
-                                    entry_id.with(oi as u64),
-                                    option_label,
-                                    None,
-                                    None,
-                                    false,
-                                );
-                                if resp.clicked {
-                                    hit = Some(action.clone());
-                                    ui.close_popup();
-                                }
-                            }
+                            // At most `SUBMENU_MAX_VISIBLE` rows are shown at
+                            // once (ui-spec §6.8: max-height 200 px,
+                            // overflow-y auto); the rest scroll, so every
+                            // playlist stays reachable.
+                            let visible = options.len().min(SUBMENU_MAX_VISIBLE);
+                            let view = col.fixed(visible as f32 * MENU_ITEM_HEIGHT);
+                            let content_h = options.len() as f32 * MENU_ITEM_HEIGHT;
+                            ui.scroll_area(
+                                options_scroll_id(state.id, idx),
+                                view,
+                                content_h,
+                                |ui, content| {
+                                    for (oi, (option_label, action)) in options.iter().enumerate() {
+                                        let r = Rect::new(
+                                            content.x,
+                                            content.y + oi as f32 * MENU_ITEM_HEIGHT,
+                                            content.w,
+                                            MENU_ITEM_HEIGHT,
+                                        );
+                                        // Rows scrolled out of the viewport are
+                                        // neither painted nor clickable.
+                                        if r.bottom() <= view.y || r.y >= view.bottom() {
+                                            continue;
+                                        }
+                                        let resp = ui.menu_item_with_id(
+                                            r,
+                                            entry_id.with(oi as u64),
+                                            option_label,
+                                            None,
+                                            None,
+                                            false,
+                                        );
+                                        if resp.clicked {
+                                            hit = Some(action.clone());
+                                            ui.close_popup();
+                                        }
+                                    }
+                                },
+                            );
                         }
                     }
                 }
@@ -303,6 +325,11 @@ pub fn layer(ui: &mut Ui, actions: &mut Vec<Action>) -> bool {
     }
 
     if let Some(expanded) = toggle {
+        // A freshly expanded submenu starts at its first option, not wherever a
+        // previous expansion was left scrolled.
+        if let Some(idx) = expanded {
+            ui.reset_scroll(options_scroll_id(state.id, idx));
+        }
         with_open(|open| {
             if let Some(open) = open.as_mut() {
                 open.expanded = expanded;
@@ -310,6 +337,11 @@ pub fn layer(ui: &mut Ui, actions: &mut Vec<Action>) -> bool {
         });
     }
     true
+}
+
+/// The scroll container id of entry `idx`'s expanded option list.
+fn options_scroll_id(menu: Id, idx: usize) -> Id {
+    menu.with(("entry-options", idx as u64))
 }
 
 /// Pin the arrow over the open menu's inert backdrop.

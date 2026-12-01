@@ -187,7 +187,7 @@ impl App {
             }
         }
         // Kick off cover downloads the screens asked for during the last frame.
-        let requests = std::mem::take(&mut self.state.cover_requests);
+        let requests = self.state.covers.borrow_mut().take_requests();
         for url in requests {
             self.controller.request_cover(url);
         }
@@ -309,11 +309,16 @@ impl App {
                 }
             },
             ControllerEvent::UpdateStatus(status) => {
-                if status.update_available {
+                // The banner is the *notification*: with notifications off, a
+                // manual "Check now" reports through the Settings row only and
+                // must not bring the banner back.
+                if status.update_available && self.state.update_notifications {
                     self.state.update_banner = Some(status.clone());
                 }
                 self.state.update_status = Some(status);
+                self.state.update_checking = false;
             }
+            ControllerEvent::UpdateCheckFailed => self.state.update_checking = false,
             ControllerEvent::Cover(image) => {
                 // A cover can only be used if its cache entry still exists: the
                 // entry is what the screens look the texture up through. It can
@@ -321,13 +326,13 @@ impl App {
                 // prefers failed/never-decoded URLs, but a stale request is a
                 // candidate too), so an orphaned reply is simply dropped rather
                 // than uploading a texture nothing could ever release.
-                if !self.state.covers.contains_key(&image.url) {
+                if !self.state.covers.borrow().contains_key(&image.url) {
                     debug!("dropping cover for unknown url: {}", image.url);
                     return;
                 }
                 let id = self.state.next_texture_id;
                 self.state.next_texture_id = self.state.next_texture_id.wrapping_add(1);
-                if let Some(entry) = self.state.covers.get_mut(&image.url) {
+                if let Some(entry) = self.state.covers.borrow_mut().get_mut(&image.url) {
                     entry.texture = Some(id);
                     entry.requested = false;
                 }
@@ -336,7 +341,7 @@ impl App {
                 self.trim_cover_textures();
             }
             ControllerEvent::CoverFailed(url) => {
-                if let Some(entry) = self.state.covers.get_mut(&url) {
+                if let Some(entry) = self.state.covers.borrow_mut().get_mut(&url) {
                     entry.failed = true;
                     entry.requested = false;
                 }
@@ -346,6 +351,14 @@ impl App {
                 self.navigate(View::Artist(id));
             }
             ControllerEvent::Online(online) => {
+                // Reconnected: covers that failed while offline are requested
+                // again by the next frame that shows them (the controller
+                // forgot its failure list on the same transition).
+                if online && !self.state.online {
+                    for entry in self.state.covers.borrow_mut().values_mut() {
+                        entry.failed = false;
+                    }
+                }
                 self.state.online = online;
                 debug!("network reachability: {online}");
             }
@@ -399,44 +412,62 @@ impl App {
         }
         let query = query.clone();
         self.search_debounce = None;
+        // The edit only changed surrounding whitespace (the box holds the raw
+        // text, the search runs on the trimmed one): these are the results
+        // already shown or in flight. Show them rather than clearing the list
+        // and issuing the identical request again. An explicit submit (Enter /
+        // the Search button) still re-runs the search.
+        if query == self.state.search.shown_query {
+            if self.state.view != View::Search {
+                self.navigate(View::Search);
+            }
+            return;
+        }
         self.dispatch_ui(Action::Search(query));
     }
 
     /// Keep the cover-texture cache bounded (see [`MAX_CACHED_COVERS`]).
     ///
-    /// Evicts the oldest decoded covers — texture ids are handed out in upload
-    /// order, so the lowest id is the oldest — and releases their GPU images
-    /// through the UI's dropped-texture list (the renderer retires them safely
-    /// after the in-flight frames). The cache entries are removed with their
+    /// Evicts the least recently *shown* decoded covers first
+    /// ([`CoverEntry::last_used`](crate::state::CoverEntry), stamped by every
+    /// frame that asks for the cover) and, among covers last shown in the same
+    /// frame, the oldest upload (texture ids are handed out in upload order).
+    /// Evicting by upload age alone threw away exactly the covers that are
+    /// always on screen — Home's cards, the player bar — as soon as 256 newer
+    /// ones had been decoded, and each then had to be fetched again. The GPU
+    /// images are released through the UI's dropped-texture list (the renderer
+    /// retires them safely after the in-flight frames). The cache entries are removed with their
     /// texture ([`State::remove_cover`]), keeping the insertion order in sync;
     /// only entries that own a texture are chosen, so an in-flight fetch is
     /// never orphaned by this trimmer (the separate entry cap in
     /// [`State::request_cover`] handles never-decoded URLs). Called after every
     /// decoded cover arrives.
     fn trim_cover_textures(&mut self) {
-        if self.state.covers.len() <= MAX_CACHED_COVERS {
+        if self.state.covers.borrow().len() <= MAX_CACHED_COVERS {
             return;
         }
-        let mut loaded: Vec<(TextureId, String)> = self
+        let mut loaded: Vec<(u64, TextureId, String)> = self
             .state
             .covers
+            .borrow()
             .iter()
-            .filter_map(|(url, entry)| entry.texture.map(|id| (id, url.clone())))
+            .filter_map(|(url, entry)| entry.texture.map(|id| (entry.last_used, id, url.clone())))
             .collect();
         if loaded.len() <= MAX_CACHED_COVERS {
             return;
         }
-        loaded.sort_unstable_by_key(|(id, _)| *id);
+        loaded.sort_unstable_by_key(|(last_used, id, _)| (*last_used, *id));
         let excess = loaded.len() - MAX_CACHED_COVERS;
-        for (id, url) in loaded.into_iter().take(excess) {
+        for (_, id, url) in loaded.into_iter().take(excess) {
             // The entry may have been replaced by a re-request in the meantime;
             // only drop the texture that is still stored for this URL.
-            if self
+            let still_owned = self
                 .state
                 .covers
+                .borrow()
                 .get(&url)
-                .is_some_and(|entry| entry.texture == Some(id))
-            {
+                .is_some_and(|entry| entry.texture == Some(id));
+            if still_owned {
                 self.state.remove_cover(&url);
                 self.ui.drop_texture(id);
             }
@@ -447,6 +478,7 @@ impl App {
     /// `main.rs` and can be taken with [`Self::take_window_commands`].
     pub fn frame(&mut self, input: InputState) -> PaintList {
         self.now = input.time;
+        self.state.covers.borrow_mut().begin_frame();
         let viewport = input.viewport;
 
         // Global keyboard shortcuts (the old UI's Window-level listeners): skip
@@ -559,6 +591,10 @@ impl App {
                 // whitespace the user just typed — a space at the end of its
                 // frame vanished, so `"sign of the time"` searched as
                 // `"signofthetime"`.
+                // New results start at the top, also when the Search view is
+                // already showing (where `navigate` sees no view change).
+                self.ui
+                    .reset_scroll(crate::screens::pages::main_scroll_id());
                 self.state.search.meta_query(&query);
                 // Route through the shared navigation helper, not a raw view
                 // assignment: submitting a search must bump the page generation
@@ -577,6 +613,7 @@ impl App {
             }
             SetCrossfade(secs) => {
                 self.state.crossfade = secs;
+                self.state.remember_crossfade(secs);
                 self.controller.dispatch(Action::SetCrossfade(secs));
             }
             SetDiscordRpc(enabled) => {
@@ -592,6 +629,10 @@ impl App {
                 }
             }
             SetOnline(online) => self.state.online = online,
+            CheckUpdate => {
+                self.state.update_checking = !self.state.preview;
+                self.controller.dispatch(Action::CheckUpdate);
+            }
             DismissUpdateBanner => self.state.update_banner = None,
             Toast(message) => self.toast(message),
             ToastError(message) => self.toast_error(message),
@@ -651,6 +692,14 @@ impl App {
         // (`OpenPlaylist`) must not leave it floating over the new page. The
         // per-frame auto-close only covers menus that no screen drew.
         crate::screens::menu::close(&mut self.ui);
+        // The non-Home views share one scroll container; without this a
+        // playlist opened from a deep-scrolled Liked list started mid-list
+        // (ui-spec §7 allows resetting on a view change). Re-selecting the view
+        // already shown keeps its position, and Home has its own container.
+        if self.state.view != view {
+            self.ui
+                .reset_scroll(crate::screens::pages::main_scroll_id());
+        }
         self.state.view = view;
         // Issue page loads / cancel superseded ones; search and local views are
         // ignored by the controller.
@@ -905,15 +954,23 @@ mod tests {
             app.apply_controller_event(cover_event(&url));
         }
 
-        assert_eq!(app.state.covers.len(), MAX_CACHED_COVERS, "bounded cache");
+        assert_eq!(
+            app.state.covers.borrow().len(),
+            MAX_CACHED_COVERS,
+            "bounded cache"
+        );
         assert!(
             app.state
                 .covers
+                .borrow()
                 .contains_key(&format!("https://img.example/{}", total - 1)),
             "the newest cover must survive"
         );
         assert!(
-            !app.state.covers.contains_key("https://img.example/0"),
+            !app.state
+                .covers
+                .borrow()
+                .contains_key("https://img.example/0"),
             "the oldest cover is evicted first"
         );
 
@@ -921,6 +978,109 @@ mod tests {
         // drop list into the next frame's paint list.
         let paint = app.ui.end_frame();
         assert_eq!(paint.dropped.len(), total - MAX_CACHED_COVERS);
+    }
+
+    /// Switching to another view starts it at the top; re-selecting the view
+    /// already shown keeps the position.
+    #[test]
+    fn navigating_to_another_view_resets_the_shared_scroll() {
+        let mut app = App::new(false, Controller::new_preview());
+        let scroll = crate::screens::pages::main_scroll_id();
+        app.state.view = View::Liked;
+        app.ui.set_scroll_offset(scroll, 480.0);
+
+        app.navigate(View::Liked);
+        assert_eq!(app.ui.scroll_offset(scroll), 480.0, "same view: kept");
+
+        app.navigate(View::Playlist("pl-1".into()));
+        assert_eq!(app.ui.scroll_offset(scroll), 0.0, "new view: top");
+    }
+
+    /// The Settings switch turns crossfade back on at the length it had.
+    #[test]
+    fn crossfade_remembers_its_length_across_the_switch() {
+        let mut app = App::new(false, Controller::new_preview());
+        assert_eq!(
+            app.state.crossfade_memory,
+            crate::state::DEFAULT_CROSSFADE_SECS
+        );
+        app.dispatch_ui(Action::SetCrossfade(9.0));
+        app.dispatch_ui(Action::SetCrossfade(0.0));
+        assert_eq!(app.state.crossfade, 0.0);
+        assert_eq!(app.state.crossfade_memory, 9.0, "off does not forget");
+    }
+
+    /// Eviction is by how recently a cover was shown, not by upload age: the
+    /// covers a frame is still asking for survive, however old their upload.
+    #[test]
+    fn covers_still_on_screen_outlive_newer_ones_that_are_not() {
+        let mut app = App::new(false, Controller::new_preview());
+        let url = |index: usize| format!("https://img.example/{index}");
+        for index in 0..MAX_CACHED_COVERS {
+            assert!(app.state.request_cover(&url(index)).is_none());
+            app.apply_controller_event(cover_event(&url(index)));
+        }
+        // Later frames keep showing only the first eight (Home's cards, say).
+        app.state.covers.borrow_mut().begin_frame();
+        for index in 0..8 {
+            assert!(app.state.request_cover(&url(index)).is_some());
+        }
+        // Eight new covers arrive and push the cache over its bound.
+        for index in MAX_CACHED_COVERS..MAX_CACHED_COVERS + 8 {
+            assert!(app.state.request_cover(&url(index)).is_none());
+            app.apply_controller_event(cover_event(&url(index)));
+        }
+        assert_eq!(
+            app.state.covers.borrow().len(),
+            MAX_CACHED_COVERS,
+            "bounded cache"
+        );
+        for index in 0..8 {
+            assert!(
+                app.state.cover_texture(&url(index)).is_some(),
+                "cover {index} is on screen and must survive"
+            );
+        }
+        for index in 8..16 {
+            assert!(
+                !app.state.covers.borrow().contains_key(&url(index)),
+                "cover {index} was the least recently shown and is evicted"
+            );
+        }
+    }
+
+    /// Typing only whitespace around a query that is already shown must not
+    /// clear the results and search again; a different query still does.
+    #[test]
+    fn a_whitespace_only_edit_does_not_repeat_the_search() {
+        let mut app = App::new(false, Controller::new_preview());
+        app.state.search.shown_query = "daft punk".to_owned();
+        app.state.search.songs = vec![rift_types::Track {
+            id: "t1".into(),
+            title: "Song".into(),
+            artist: "Artist".into(),
+            album: None,
+            duration: None,
+            cover: String::new(),
+            artists: Vec::new(),
+            album_id: None,
+        }];
+        app.state.view = View::Home;
+        app.ui
+            .request_focus(crate::screens::chrome::search_input_id());
+
+        app.search_debounce = Some(("daft punk".to_owned(), 0.0));
+        app.flush_search_debounce();
+        assert_eq!(app.state.search.songs.len(), 1, "the results are kept");
+        assert_eq!(app.state.view, View::Search, "and shown");
+        assert!(app.search_debounce.is_none());
+
+        app.search_debounce = Some(("daft punk live".to_owned(), 0.0));
+        app.flush_search_debounce();
+        assert_eq!(
+            app.state.search.shown_query, "daft punk live",
+            "a different query is a new search"
+        );
     }
 
     /// A reply whose cache entry no longer exists (evicted, or never requested)
@@ -937,6 +1097,84 @@ mod tests {
         );
     }
 
+    /// "Checking…" is shown only while a check is really in flight, and a
+    /// manual check with notifications off reports in Settings without raising
+    /// the banner.
+    #[test]
+    fn the_update_check_state_follows_the_check_and_respects_the_setting() {
+        let available = || rift_types::UpdateStatus {
+            current: "0.6.1".into(),
+            latest: Some("0.7.0".into()),
+            update_available: true,
+            url: None,
+        };
+        let mut app = App::new(false, Controller::new_preview());
+        app.state.preview = false;
+        assert!(!app.state.update_checking, "nothing is running at rest");
+
+        app.dispatch_ui(Action::CheckUpdate);
+        assert!(app.state.update_checking, "Check now starts a check");
+        app.apply_controller_event(ControllerEvent::UpdateCheckFailed);
+        assert!(!app.state.update_checking, "a failed check is over");
+        assert!(app.state.update_status.is_none());
+
+        // Notifications off: status only, no banner.
+        app.state.update_notifications = false;
+        app.dispatch_ui(Action::CheckUpdate);
+        app.apply_controller_event(ControllerEvent::UpdateStatus(available()));
+        assert!(!app.state.update_checking);
+        assert!(app.state.update_status.is_some());
+        assert!(
+            app.state.update_banner.is_none(),
+            "the banner is the notification the user turned off"
+        );
+
+        // Notifications on: the banner is raised.
+        app.state.update_notifications = true;
+        app.apply_controller_event(ControllerEvent::UpdateStatus(available()));
+        assert!(app.state.update_banner.is_some());
+    }
+
+    /// A cover URL with stray whitespace still finds its own reply: the cache
+    /// key and the controller's reply key are the same trimmed string.
+    #[test]
+    fn a_cover_url_with_stray_whitespace_still_loads() {
+        let mut app = App::new(false, Controller::new_preview());
+        let raw = "  https://img.example/padded  ";
+        assert_eq!(app.state.request_cover(raw), None);
+        // The controller replies under the trimmed URL.
+        app.apply_controller_event(cover_event("https://img.example/padded"));
+        assert!(
+            app.state.cover_texture(raw).is_some(),
+            "the padded URL resolves to the uploaded texture"
+        );
+        assert!(app.state.request_cover(raw).is_some());
+    }
+
+    /// A cover that failed while offline is requested again once the network
+    /// is back; while still offline (or online throughout) it stays failed.
+    #[test]
+    fn covers_that_failed_offline_are_retried_after_reconnecting() {
+        let mut app = App::new(false, Controller::new_preview());
+        let url = "https://img.example/offline-cover";
+        assert_eq!(app.state.request_cover(url), None);
+        app.apply_controller_event(ControllerEvent::Online(false));
+        app.apply_controller_event(ControllerEvent::CoverFailed(url.to_owned()));
+        assert!(app.state.covers.borrow()[url].failed);
+
+        app.apply_controller_event(ControllerEvent::Online(true));
+        assert!(
+            !app.state.covers.borrow()[url].failed,
+            "a reconnect clears the mark"
+        );
+        assert!(app.state.online);
+
+        // A failure while online is not cleared by a redundant Online(true).
+        app.apply_controller_event(ControllerEvent::CoverFailed(url.to_owned()));
+        app.apply_controller_event(ControllerEvent::Online(true));
+        assert!(app.state.covers.borrow()[url].failed);
+    }
+
     /// An offline session can produce far more failed cover URLs than decoded
     /// ones. They must not accumulate for the whole session, and the cap must
     /// not get in the way of a cover that does load afterwards.
@@ -949,9 +1187,9 @@ mod tests {
             app.apply_controller_event(ControllerEvent::CoverFailed(url));
         }
         assert!(
-            app.state.covers.len() <= MAX_CACHED_COVER_ENTRIES,
+            app.state.covers.borrow().len() <= MAX_CACHED_COVER_ENTRIES,
             "failed urls must stay bounded, got {}",
-            app.state.covers.len()
+            app.state.covers.borrow().len()
         );
 
         let url = "https://img.example/decoded-after-failures";
@@ -962,7 +1200,7 @@ mod tests {
             "a cover fetched after many failures must still load"
         );
         assert!(
-            app.state.covers.len() <= MAX_CACHED_COVER_ENTRIES,
+            app.state.covers.borrow().len() <= MAX_CACHED_COVER_ENTRIES,
             "the loaded cover must not lift the entry cap"
         );
         let paint = app.ui.end_frame();

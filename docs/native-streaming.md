@@ -296,6 +296,16 @@ Implementation notes:
   same total length. Splicing a different rendition's remainder onto the existing
   prefix would pass every length check and publish corrupt audio, so that case
   fails and the caller's retry restarts from zero.
+- **Transient failures are retried in place, from the bytes already received.**
+  A connection that drops, a body that ends early, and the statuses `408`, `429`
+  and `5xx` are `AttemptError::Transient`: the transfer waits
+  (`TRANSIENT_RETRY_DELAYS`, 0.5 s then 1.5 s) and issues the next ranged request
+  at `sink.len()`, so a Wi-Fi blip in the last megabyte of a track does not
+  restart it or fail it. Two budgets bound this: the *stalled* count (retries
+  since the transfer last gained `NO_PROGRESS_MIN_BYTES`) may not exceed the
+  delay table, and the transfer as a whole gets `MAX_TRANSIENT_RETRIES` (12).
+  Timeouts are **not** transient here — the no-progress deadline below owns slow
+  links — and neither is any other status: those fail the attempt as before.
 - **No-progress deadline:** in addition to the per-read timeout, every chunk (and
   empty body frame) updates a rolling 30 s window; once the window has expired it
   requires at least 1 KiB of *bytes* **proportionally** over the elapsed period
@@ -310,6 +320,13 @@ Implementation notes:
   rules in `commands/downloads.rs` stay authoritative.
 - `fetch_bytes` for playback keeps the current in-memory contract (the decoder
   needs the bytes); progress is not surfaced for playback.
+- **A fetch nobody is waiting for is dropped.** Both playback fetch sites run
+  under `util::until_abandoned`, which polls every `ABANDON_POLL` (250 ms) and
+  drops the future — cancelling the HTTP transfer — once the request is stale: a
+  normal play when `core.generation` has moved on (the user skipped past it), a
+  crossfade prefetch when its hold is `Stale`. Skipping quickly through a queue
+  therefore no longer leaves one full download running per skipped track. The
+  download worker uses the same helper with "the claim is no longer current".
 
 ### 3.3 Backend integration (native only)
 
@@ -332,7 +349,9 @@ Implementation notes:
   103-character prefix plus `!` and 16 uppercase hex digits of FNV-1a over the
   full id. That capped form is deliberately undecodable; `Downloads` records
   `stem -> id` in `downloads/.names.json` (atomic temp+flush+rename) *before*
-  the `.part` rename, and `load` prunes entries whose file is gone. The same
+  the `.part` rename (and only after every publish refusal check has passed, so
+  a refused publish cannot leave an index entry for a file that was never
+  written), and `load` prunes entries whose file is gone. The same
   index records a stem containing `_`: a pre-P5 fold could have produced that
   name for a different id, so the entry marks the file as owned by this id.
   Playback applies the same ownership test (`legacy_name_owned_by_other`) before
@@ -343,12 +362,32 @@ Implementation notes:
   to `legacy_safe_stem(id)` after the current name, so an old `<id>.m4a`
   (uppercase preserved) or a folded `a_b.m4a` for `a/b` still plays offline after
   an upgrade. Nothing is renamed or deleted at load (the scan still removes only
-  zero-byte `.m4a` and leftover `.part` files); an explicit remove deletes the
+  zero-byte `.m4a` and leftover `*.m4a.part` files — Rift's own scratch names;
+  any other `*.part` in the directory is not ours and is left alone); an
+  explicit remove deletes the
   current name, the legacy name and the `.part`, except that an index-owned `_`
   name belonging to another id is left intact. A folded legacy name without an
   index entry is ambiguous by nature — it cannot say which of several ids it was
   written for — so it is accepted for every id that folds to it, exactly as the
   pre-fix lookup did; new files never create that situation.
+- **Transfers are bounded across batches.** Every "Download" action starts its
+  own sequential batch, so the per-batch loop alone did not limit anything: the
+  store hands out `MAX_CONCURRENT_DOWNLOADS` (3) slots
+  (`Downloads::transfer_permit`) and a batch holds one only while a track is
+  transferring. Playback fetches do not take a slot — the track the user wants
+  to hear must never queue behind downloads.
+- **A dead link ends a batch once, not once per track.** The first pass probes
+  reachability (`util::is_online`) on the first failure of a streak and on every
+  fifth (`offline_probe_due`); when the probe says offline, the failed and
+  remaining tracks are all marked failed (each row then offers its retry) and
+  one "you appear to be offline" notice is emitted, instead of every remaining
+  track resolving, failing and backing off on its own.
+- **A give-up names the attempt, not the track.** The retry pass carries each
+  failed track with the claim token of the attempt that failed
+  (`FailedAttempt`), and every give-up path calls
+  `mark_failed_attempt(id, token)`. Looking the id's current token up again at
+  that point could find a newer attempt — a manual retry started during the
+  backoff — and fail a transfer that is running fine.
 - There is **no fallback backend, no environment switch and no external
   process**. A native failure surfaces as the fetch/download error: playback
   toasts it, the download worker cleans the `.part` file and lets the existing
@@ -733,6 +772,11 @@ items marked *fixed* are already in the tree with regression tests (§4.2).
   worker re-checks before and after the rename so a canceled transfer publishes
   nothing and emits no error. Store transitions and the publish seam are
   unit-tested; only the live network transfer remains probe-only.
+  *Extended 2026-11-27:* removal now also stops the work — a queued track whose
+  claim is gone is skipped without a resolve, and an in-flight transfer is
+  dropped within 250 ms (`commands::downloads::until_abandoned`); before this a
+  removed batch downloaded every remaining track in full and deleted each at
+  publish time.
 - **Toast flood:** *fixed 2026-11-22.* A fully failed fresh batch now emits one
   coalesced `Error` per pass (a single failure keeps its exact message); the
   per-track `failed` marks offer the retries.

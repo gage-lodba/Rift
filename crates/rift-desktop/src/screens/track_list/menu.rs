@@ -57,7 +57,7 @@ pub fn track_menu_entries(
     let downloaded = state.downloads.downloaded.contains(&track.id);
     let downloading = state.downloads.downloading.contains(&track.id);
     let failed = state.downloads.failed.contains(&track.id);
-    let pinned = downloaded && state.pinned_ids().contains(&track.id);
+    let pinned = downloaded && is_pinned(state, track);
     if downloaded && pinned {
         out.push(menu::Entry::inert(menu::Item::new(
             "Kept offline by a playlist",
@@ -126,4 +126,15 @@ pub fn open_track_menu(
     let entries = track_menu_entries(state, track, playlist_id);
     let id = Id::from_str("track-menu").with(&track.id);
     menu::open(ui, id, anchor, entries);
+}
+
+/// Whether `track`'s offline copy is pinned by a fully downloaded playlist.
+///
+/// This reads the library as it is, which is only right because the views draw
+/// their lists by reference: while they still moved a playlist's tracks out of
+/// the state for the frame, that playlist looked empty here and its own rows
+/// read as unpinned (the menu offered "Remove download" inside a kept-offline
+/// playlist).
+pub fn is_pinned(state: &State, track: &Track) -> bool {
+    state.pinned_ids().contains(&track.id)
 }

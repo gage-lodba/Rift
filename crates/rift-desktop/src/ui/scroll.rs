@@ -154,7 +154,11 @@ impl Ui {
         debug_assert!(measured_height.is_finite());
 
         // ---- scrollbar geometry (after measuring so a dynamic height is exact) ----
-        if measured_height > 0.0 {
+        // A measured height of zero is a real answer ("the content is empty
+        // now"), not "unknown": skipping it kept the previous tall height, so a
+        // dynamic container whose content went away still showed its old
+        // scrollbar and offset over nothing.
+        if measured_height >= 0.0 {
             content_height = measured_height;
             max_offset = (content_height - rect.h).max(0.0);
             has_bar = max_offset > 0.0;

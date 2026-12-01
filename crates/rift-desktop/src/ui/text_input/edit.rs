@@ -27,6 +27,7 @@ impl Ui {
         let mut cancelled = false;
         let command = self.input().command();
         let shift = self.input().modifiers.shift;
+        let word = word_modifier(self.input().modifiers, cfg!(target_os = "macos"));
         let keys = self.input().keys.clone();
         let typed = self.input().text.clone();
         let now = self.time();
@@ -59,7 +60,11 @@ impl Ui {
                 Key::Backspace => {
                     let (start, end) =
                         selection_range(text, st.cursor, st.anchor).unwrap_or_else(|| {
-                            let prev = prev_boundary(text, st.cursor);
+                            let prev = if word {
+                                prev_word_boundary(text, st.cursor)
+                            } else {
+                                prev_boundary(text, st.cursor)
+                            };
                             (prev, st.cursor)
                         });
                     if start != end {
@@ -72,7 +77,11 @@ impl Ui {
                 Key::Delete => {
                     let (start, end) =
                         selection_range(text, st.cursor, st.anchor).unwrap_or_else(|| {
-                            let next = next_boundary(text, st.cursor);
+                            let next = if word {
+                                next_word_boundary(text, st.cursor)
+                            } else {
+                                next_boundary(text, st.cursor)
+                            };
                             (st.cursor, next)
                         });
                     if start != end {
@@ -83,45 +92,11 @@ impl Ui {
                     }
                 }
                 Key::Left => {
-                    let mut next = if shift {
-                        st.anchor.unwrap_or(st.cursor)
-                    } else {
-                        selection_range(text, st.cursor, st.anchor)
-                            .map(|(s, _)| s)
-                            .unwrap_or(st.cursor)
-                    };
-                    if !shift || st.anchor.is_none() {
-                        next = prev_boundary(text, st.cursor);
-                    }
-                    if shift {
-                        if st.anchor.is_none() {
-                            st.anchor = Some(st.cursor);
-                        }
-                    } else {
-                        st.anchor = None;
-                    }
-                    st.cursor = next;
+                    st.cursor = move_caret(text, st, shift, word, Direction::Back);
                     st.blink_start = now;
                 }
                 Key::Right => {
-                    let mut next = if shift {
-                        st.anchor.unwrap_or(st.cursor)
-                    } else {
-                        selection_range(text, st.cursor, st.anchor)
-                            .map(|(_, e)| e)
-                            .unwrap_or(st.cursor)
-                    };
-                    if !shift || st.anchor.is_none() {
-                        next = next_boundary(text, st.cursor);
-                    }
-                    if shift {
-                        if st.anchor.is_none() {
-                            st.anchor = Some(st.cursor);
-                        }
-                    } else {
-                        st.anchor = None;
-                    }
-                    st.cursor = next;
+                    st.cursor = move_caret(text, st, shift, word, Direction::Forward);
                     st.blink_start = now;
                 }
                 Key::Home => {
@@ -255,6 +230,52 @@ fn next_boundary(text: &str, i: usize) -> usize {
     i
 }
 
+/// Which way an arrow key moves the caret.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    Back,
+    Forward,
+}
+
+/// The caret position after one Left/Right press, updating the selection
+/// anchor.
+///
+/// * With Shift the selection *extends*: the anchor is planted at the caret the
+///   first time and then stays put while the caret keeps stepping one boundary
+///   per press (so a selection can also shrink back through its anchor).
+/// * Without Shift an existing selection collapses to its near edge (Left →
+///   start, Right → end) without also stepping; with no selection the caret
+///   moves one boundary.
+/// * With the word modifier ([`word_modifier`]) a step is a whole word instead
+///   of one character.
+fn move_caret(
+    text: &str,
+    st: &mut TextEditState,
+    shift: bool,
+    word: bool,
+    direction: Direction,
+) -> usize {
+    let step = |from: usize| match (direction, word) {
+        (Direction::Back, false) => prev_boundary(text, from),
+        (Direction::Forward, false) => next_boundary(text, from),
+        (Direction::Back, true) => prev_word_boundary(text, from),
+        (Direction::Forward, true) => next_word_boundary(text, from),
+    };
+    if shift {
+        if st.anchor.is_none() {
+            st.anchor = Some(st.cursor);
+        }
+        return step(st.cursor);
+    }
+    let selection = selection_range(text, st.cursor, st.anchor);
+    st.anchor = None;
+    match (selection, direction) {
+        (Some((start, _)), Direction::Back) => start,
+        (Some((_, end)), Direction::Forward) => end,
+        (None, _) => step(st.cursor),
+    }
+}
+
 /// `(start, end)` of the selection if there is one, else `None`.
 pub(super) fn selection_range(
     text: &str,
@@ -270,11 +291,60 @@ pub(super) fn selection_range(
     Some((cursor.min(anchor), cursor.max(anchor)))
 }
 
+/// Whether the held modifiers ask for word-wise movement/deletion: Ctrl on
+/// Windows and Linux, Option on macOS (where Ctrl+arrow belongs to the system).
+pub(super) fn word_modifier(modifiers: crate::ui::Modifiers, macos: bool) -> bool {
+    if macos {
+        modifiers.alt
+    } else {
+        modifiers.ctrl
+    }
+}
+
+/// What double-click selection and word-wise movement treat as part of a word.
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_' || ch == '-'
+}
+
+/// The caret position one word back from `i`: over any separators before the
+/// caret, then to the start of the word before them.
+pub(super) fn prev_word_boundary(text: &str, i: usize) -> usize {
+    let i = floor_boundary(text, i);
+    let mut at = i;
+    let mut in_word = false;
+    for (idx, ch) in text[..i].char_indices().rev() {
+        if is_word_char(ch) {
+            in_word = true;
+        } else if in_word {
+            break;
+        }
+        at = idx;
+    }
+    at
+}
+
+/// The caret position one word forward from `i`: over any separators after the
+/// caret, then to the end of the word after them.
+pub(super) fn next_word_boundary(text: &str, i: usize) -> usize {
+    let i = floor_boundary(text, i);
+    let mut at = i;
+    let mut in_word = false;
+    for (idx, ch) in text[i..].char_indices() {
+        if is_word_char(ch) {
+            in_word = true;
+        } else if in_word {
+            break;
+        }
+        at = i + idx + ch.len_utf8();
+    }
+    at
+}
+
 pub(super) fn word_start(text: &str, i: usize) -> usize {
     let i = floor_boundary(text, i);
     let mut start = i;
     for (idx, ch) in text[..i].char_indices().rev() {
-        if !ch.is_alphanumeric() && ch != '_' && ch != '-' {
+        if !is_word_char(ch) {
             break;
         }
         start = idx;
@@ -286,7 +356,7 @@ pub(super) fn word_end(text: &str, i: usize) -> usize {
     let i = floor_boundary(text, i);
     let mut end = i;
     for (idx, ch) in text[i..].char_indices() {
-        if !ch.is_alphanumeric() && ch != '_' && ch != '-' {
+        if !is_word_char(ch) {
             break;
         }
         end = i + idx + ch.len_utf8();

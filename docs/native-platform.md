@@ -44,7 +44,7 @@ so an existing installation keeps its remembered window.
 * The real user file is never written by tests; `load`/`save` take an explicit
   directory, and the tests use throwaway directories.
 
-Exact schema (unchanged from the old window-state plugin):
+Schema (the old window-state plugin's keys, plus the optional physical pair):
 
 ```json
 {
@@ -55,6 +55,8 @@ Exact schema (unchanged from the old window-state plugin):
     "y": -8,
     "prev_x": 2552,
     "prev_y": -8,
+    "physical_x": 3828,
+    "physical_y": -12,
     "maximized": true,
     "visible": true,
     "decorated": false,
@@ -63,11 +65,23 @@ Exact schema (unchanged from the old window-state plugin):
 }
 ```
 
-Sizes/positions are **logical pixels** (the unit of the old shell's window
+Sizes and `x`/`y` are **logical pixels** (the unit of the old shell's window
 config and of the UI layout); the module converts through the window's
 scale factor in `restore`/`track`. `prev_x`/`prev_y` mirror `x`/`y`
 (the native app restores normal geometry directly, so the pre-maximize pair has
 no separate role; writing them keeps the file schema-identical).
+
+`physical_x`/`physical_y` (added 2026-11-27) are the same outer position in
+**physical pixels**, written whenever the platform reports a window position
+(`WindowState::physical`, `None` on Wayland and for files without the pair).
+`restore_target` picks the unit that names the same spot again: the physical
+pair where the desktop is laid out in physical pixels (Windows, X11) — the
+logical value was divided by the scale of the monitor the window was on and
+would be multiplied back by the scale of the monitor the *new* window starts
+on, which is the wrong monitor on mixed-DPI setups — and `x`/`y` where the
+desktop is laid out in logical units (macOS), and for any file without the
+pair (the pre-existing behaviour). Readers that do not know the keys ignore
+them; half a pair is ignored.
 
 Read rules on load: a missing/unreadable/corrupt file → `None` (file is left in
 place). A `"main"` window object is used; another window label falls back to the
@@ -155,12 +169,19 @@ if saved.is_some() {
 // In window_event:
 //   Resized | Moved | ScaleFactorChanged | Maximized | Unmaximized
 //       => window_state::track(&window, &mut state);
-//   CloseRequested => { window_state::track(&window, &mut state);
-//                       window_state::save_on_exit(&state); ... }
+//   CloseRequested => event_loop.exit();
 
-// On exit (just before the event loop returns), if not already saved:
+// In `exiting` — the one place every way out goes through (the OS close
+// request, the titlebar's own Close button, a fatal startup error):
+window_state::track(&window, &mut state);
 window_state::save_on_exit(&state);
 ```
+
+The geometry is tracked and saved exactly once, in `exiting`. Saving from
+`CloseRequested` as well wrote the file twice, and the titlebar Close button —
+the normal way out of this undecorated window — raises no window event at all,
+so it used to exit without the final `track`. `save` writes a temp file,
+`fsync`s it, then renames it into place.
 
 The `winit` calls used are `request_inner_size` (winit 0.30: the size request is
 a hint, hence `let _ =`), `set_outer_position`, `set_maximized`, `is_maximized`,
@@ -197,16 +218,25 @@ that in the UX if desired ("Rift is already running").
 pub const ...; // none
 pub fn instance_name() -> String;              // stable resource name (for logs/tests)
 pub struct SingleInstance { /* platform guard */ }
+pub enum AcquireError {
+    /// Another process holds the guard: the second launch exits quietly (0).
+    AlreadyRunning,
+    /// The guard could not be created or locked (unwritable/read-only data
+    /// directory, full disk, bad RIFT_DATA_DIR, a refused mutex). The string is
+    /// human-readable and names the resource; `main` fails with it instead of
+    /// claiming "already running".
+    Unavailable(String),
+}
 impl SingleInstance {
-    /// None = another instance holds the lock (or the OS refused the resource:
-    /// treated conservatively as busy).
-    pub fn acquire() -> Option<Self>;
+    pub fn acquire() -> Result<Self, AcquireError>;
 }
 /// Convenience wrapper.
-pub fn acquire() -> Option<SingleInstance>;
-/// Diagnostic probe only (briefly acquires+releases); startup must use `acquire`.
-pub fn is_already_running() -> bool;
+pub fn acquire() -> Result<SingleInstance, AcquireError>;
 ```
+
+There is no "is it running?" probe: the argument-less API always locks the real
+data directory, so it is called once, by `main`, and never from a test (the
+platform guards are tested against a throwaway path / mutex name instead).
 
 The guard is RAII: keep it alive for the whole process; dropping it releases the
 lock.
@@ -217,12 +247,16 @@ lock.
 fn main() -> anyhow::Result<()> {
     // Before the window, backend, audio thread or runtime: a second launch must
     // not fight the first over the audio device or library files.
-    let _instance = match rift_desktop::single_instance::acquire() {
-        Some(instance) => instance,
-        None => {
+    use rift_desktop::single_instance::{self, AcquireError};
+    let _instance = match single_instance::acquire() {
+        Ok(instance) => instance,
+        Err(AcquireError::AlreadyRunning) => {
             eprintln!("Rift is already running.");
             return Ok(());
         }
+        // Not a running instance: the lock itself is unusable. Still do not
+        // start (two writers are worse), but report the real reason, non-zero.
+        Err(error @ AcquireError::Unavailable(_)) => anyhow::bail!("{error}"),
     };
     // ... window, backend, event loop ...
     Ok(())

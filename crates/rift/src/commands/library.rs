@@ -15,7 +15,7 @@
 //! reported through the event bus (`Notice` / `Error` / `OpenPlaylist` /
 //! `Library`).
 
-use rift_types::{Library, Playlist, Track};
+use rift_types::{Playlist, Track};
 use tracing::{info, warn};
 
 use super::convert::{is_audio_track, MAX_FETCH_TRACKS};
@@ -24,23 +24,29 @@ use crate::backend::BackendHandle;
 use crate::event::BackendEvent;
 use crate::util::LockExt;
 
-impl BackendHandle {
-    /// Broadcast the persisted library after a mutation.
-    fn emit_library(&self, library: &Library) {
-        self.inner.emit(BackendEvent::Library(library.clone()));
+impl crate::backend::BackendInner {
+    /// Broadcast the library exactly as `lib` holds it. Call it **while the
+    /// library lock is still held** — that is what the `&LibraryStore` is for.
+    ///
+    /// The lock is what orders library changes, so emitting under it keeps the
+    /// `Library` events in that same order. Snapshotting under the lock and
+    /// emitting after releasing it let two changes cross: the older snapshot
+    /// could be sent last and stay on screen until some later, unrelated
+    /// library event replaced it. Sending is a non-blocking channel push, and it
+    /// also makes this the only clone of the library per change.
+    pub(crate) fn emit_library(&self, lib: &crate::library::LibraryStore) {
+        self.emit(BackendEvent::Library(lib.data.clone()));
     }
+}
 
+impl BackendHandle {
     /// Toggle a track in the user's likes.
     pub fn toggle_like(&self, track: Track) {
-        // Mutate and snapshot under one guard: the emitted `Library` is then
-        // exactly the state this command produced, not whatever a concurrent
-        // command left behind between two lock acquisitions.
-        let library = {
-            let mut lib = self.inner.library.lock_safe();
-            lib.toggle_like(track);
-            lib.data.clone()
-        };
-        self.emit_library(&library);
+        // Mutate and broadcast under one guard: the emitted `Library` is then
+        // exactly the state this command produced, in the order it produced it.
+        let mut lib = self.inner.library.lock_safe();
+        lib.toggle_like(track);
+        self.inner.emit_library(&lib);
     }
 
     /// Create an empty playlist. Errors on a blank (or whitespace-only) name.
@@ -53,12 +59,9 @@ impl BackendHandle {
         if name.is_empty() {
             return Err("playlist name cannot be empty".into());
         }
-        let (playlist, library) = {
-            let mut lib = self.inner.library.lock_safe();
-            let playlist = lib.create_playlist(name.to_string());
-            (playlist, lib.data.clone())
-        };
-        self.emit_library(&library);
+        let mut lib = self.inner.library.lock_safe();
+        let playlist = lib.create_playlist(name.to_string());
+        self.inner.emit_library(&lib);
         Ok(playlist)
     }
 
@@ -105,12 +108,9 @@ impl BackendHandle {
         } else {
             name
         };
-        let (playlist, library) = {
-            let mut lib = self.inner.library.lock_safe();
-            let playlist = lib.create_playlist_with(name, tracks);
-            (playlist, lib.data.clone())
-        };
-        self.emit_library(&library);
+        let mut lib = self.inner.library.lock_safe();
+        let playlist = lib.create_playlist_with(name, tracks);
+        self.inner.emit_library(&lib);
         Ok(playlist)
     }
 
@@ -182,9 +182,7 @@ impl BackendHandle {
             else {
                 return; // cancelled
             };
-            let parsed = match std::fs::read(&path)
-                .map_err(|_| "That isn't a valid Rift playlist file.".to_owned())
-                .and_then(|body| import_playlist_from(&body))
+            let parsed = match read_import_file(&path).and_then(|body| import_playlist_from(&body))
             {
                 Ok(p) => p,
                 Err(msg) => {
@@ -192,13 +190,13 @@ impl BackendHandle {
                     return;
                 }
             };
-            let (library, id, name, count) = {
+            let (id, name, count) = {
                 let mut lib = backend.library.lock_safe();
                 let p = lib.create_playlist_with(parsed.name, parsed.tracks);
                 let count = p.tracks.len();
-                (lib.data.clone(), p.id, p.name, count)
+                backend.emit_library(&lib);
+                (p.id, p.name, count)
             };
-            backend.emit(BackendEvent::Library(library));
             // Jump the UI to the freshly imported playlist.
             backend.emit(BackendEvent::OpenPlaylist(id));
             backend.emit(BackendEvent::Notice(format!(
@@ -211,39 +209,27 @@ impl BackendHandle {
     /// Delete a playlist by id. Emits `Library` only when a playlist was
     /// actually removed.
     pub fn delete_playlist(&self, id: String) {
-        let library = {
-            let mut lib = self.inner.library.lock_safe();
-            if lib.data.playlists.iter().any(|p| p.id == id) {
-                lib.delete_playlist(&id);
-                Some(lib.data.clone())
-            } else {
-                None
-            }
-        };
-        if let Some(library) = library {
-            self.emit_library(&library);
+        let mut lib = self.inner.library.lock_safe();
+        if lib.data.playlists.iter().any(|p| p.id == id) {
+            lib.delete_playlist(&id);
+            self.inner.emit_library(&lib);
         }
     }
 
     /// Rename a playlist.
     pub fn rename_playlist(&self, id: String, name: String) {
-        let library = {
-            let mut lib = self.inner.library.lock_safe();
-            lib.rename_playlist(&id, name);
-            lib.data.clone()
-        };
-        self.emit_library(&library);
+        let mut lib = self.inner.library.lock_safe();
+        // Unknown id, blank name or no change: nothing to broadcast.
+        if lib.rename_playlist(&id, &name) {
+            self.inner.emit_library(&lib);
+        }
     }
 
     /// Move a playlist to position `to` in the sidebar order.
     pub fn move_playlist(&self, id: String, to: usize) {
-        let (moved, library) = {
-            let mut lib = self.inner.library.lock_safe();
-            let moved = lib.move_playlist(&id, to);
-            (moved, lib.data.clone())
-        };
-        if moved {
-            self.emit_library(&library);
+        let mut lib = self.inner.library.lock_safe();
+        if lib.move_playlist(&id, to) {
+            self.inner.emit_library(&lib);
         }
     }
 
@@ -268,7 +254,7 @@ impl BackendHandle {
         // downloaded" and the insert, and the new row would be pulled down for a
         // playlist that no longer qualified (or not pulled down for one that
         // did).
-        let (library, downloaded_track) = {
+        let downloaded_track = {
             let mut lib = self.inner.library.lock_safe();
             let keep_offline = lib
                 .data
@@ -284,9 +270,9 @@ impl BackendHandle {
             // Clone only on the path that actually needs the track afterwards.
             let downloaded_track = keep_offline.then(|| track.clone());
             lib.add_to_playlist(&id, track);
-            (lib.data.clone(), downloaded_track)
+            self.inner.emit_library(&lib);
+            downloaded_track
         };
-        self.emit_library(&library);
         if let Some(track) = downloaded_track {
             start_downloads(&self.inner, vec![track]);
         }
@@ -294,38 +280,77 @@ impl BackendHandle {
 
     /// Remove a track (by id) from a playlist.
     pub fn remove_from_playlist(&self, id: String, track_id: String) {
-        let library = {
-            let mut lib = self.inner.library.lock_safe();
-            lib.remove_from_playlist(&id, &track_id);
-            lib.data.clone()
-        };
-        self.emit_library(&library);
+        let mut lib = self.inner.library.lock_safe();
+        lib.remove_from_playlist(&id, &track_id);
+        self.inner.emit_library(&lib);
     }
+}
+
+/// Largest file the playlist import will read.
+///
+/// An exported playlist is a few hundred bytes per track, so even a
+/// ten-thousand-track one is a few megabytes. The ceiling is there for the
+/// file that is *not* a playlist: the Open dialog can be pointed at anything,
+/// and reading a multi-gigabyte file into memory to discover that it is not
+/// JSON would stall (or kill) the app.
+const MAX_IMPORT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Read at most `limit` bytes from `reader`; `None` when there is more.
+///
+/// Bounded by what is actually read rather than by a size looked up first, so
+/// a file that grows, or a "file" with no meaningful size, cannot get past it.
+fn read_bounded(reader: impl std::io::Read, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+
+    let mut body = Vec::new();
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut body)?;
+    Ok((body.len() as u64 <= limit).then_some(body))
+}
+
+/// Read the file the user picked for import, within [`MAX_IMPORT_BYTES`].
+fn read_import_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let not_a_playlist = || "That isn't a valid Rift playlist file.".to_owned();
+    let file = std::fs::File::open(path).map_err(|_| not_a_playlist())?;
+    read_bounded(file, MAX_IMPORT_BYTES)
+        .map_err(|_| not_a_playlist())?
+        .ok_or_else(|| "That file is too large to be a Rift playlist.".to_owned())
 }
 
 /// Extract a YouTube/YouTube Music playlist ID from a pasted URL, or accept a
 /// bare ID. Returns `None` if nothing usable is found.
+///
+/// Three shapes are understood: a `list` query parameter (a playlist link, or a
+/// watch link that is playing from one), a `/browse/VL…` link, and the id on its
+/// own. An id is letters, digits, `_` and `-`; anything else is not sent to the
+/// catalog as one.
 fn parse_playlist_id(input: &str) -> Option<String> {
     let input = input.trim();
-    if input.is_empty() {
-        return None;
-    }
-    // URL with a `list=` query parameter (music.youtube.com / youtube.com).
-    if let Some(rest) = input.split("list=").nth(1) {
-        let id: String = rest
-            .chars()
-            .take_while(|c| *c != '&' && *c != '#')
-            .collect();
-        if !id.is_empty() {
-            return Some(id);
+    let id_like = |candidate: &str| {
+        (!candidate.is_empty()
+            && candidate
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+        .then(|| candidate.to_owned())
+    };
+
+    // The `list` parameter, matched as a whole parameter name. Searching for
+    // the text "list=" also matched `playlist=`, `shortlist=` and the like, and
+    // imported whatever followed them.
+    if let Some((_, query)) = input.split_once('?') {
+        let query = query.split('#').next().unwrap_or_default();
+        if let Some(value) = query.split('&').find_map(|pair| pair.strip_prefix("list=")) {
+            return id_like(value);
         }
     }
-    // Otherwise treat the whole thing as a bare ID, but only if it looks like
-    // one (no scheme/spaces) so a stray URL without `list=` doesn't slip through.
-    if !input.contains("://") && !input.contains(char::is_whitespace) {
-        return Some(input.to_string());
+    // A browse link carries the id in the path; the client strips the `VL`.
+    if let Some((_, rest)) = input.split_once("/browse/") {
+        return id_like(rest.split(['?', '#', '/']).next().unwrap_or_default());
     }
-    None
+    // Otherwise the whole input has to be an id. A link without either of the
+    // shapes above (a watch page, a channel) contains `:` or `/` and is not.
+    id_like(input)
 }
 
 /// Make a string safe to use as a filename: keep word chars, space, dash; drop
@@ -367,7 +392,7 @@ pub(crate) fn import_playlist_from(body: &[u8]) -> Result<Playlist, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{import_playlist_from, parse_playlist_id, safe_filename};
+    use super::{import_playlist_from, parse_playlist_id, read_bounded, safe_filename};
     use rift_types::{Playlist, Track};
 
     fn track(id: &str, title: &str) -> Track {
@@ -440,6 +465,58 @@ mod tests {
             parse_playlist_id("https://youtube.com/watch?v=abc"),
             None,
             "a non-playlist URL yields nothing"
+        );
+    }
+
+    /// `list` is matched as a parameter, not as text: other parameters end in
+    /// "list=" too, and what follows them is not a playlist id.
+    #[test]
+    fn only_the_list_parameter_names_a_playlist() {
+        assert_eq!(
+            parse_playlist_id("https://music.youtube.com/watch?v=abc&list=PLxyz_-9#t=3"),
+            Some("PLxyz_-9".into()),
+            "a watch link that is playing from a playlist"
+        );
+        assert_eq!(
+            parse_playlist_id("music.youtube.com/playlist?list=PLnoScheme"),
+            Some("PLnoScheme".into())
+        );
+        assert_eq!(
+            parse_playlist_id("https://music.youtube.com/browse/VLPLabc?si=x"),
+            Some("VLPLabc".into()),
+            "a browse link carries the id in its path"
+        );
+        for not_a_playlist in [
+            "https://example.com/watch?v=abc&playlist=NOPE",
+            "https://example.com/?shortlist=1",
+            "https://music.youtube.com/playlist?list=",
+            "https://music.youtube.com/playlist?list=PL%2Fabc",
+            "music.youtube.com/channel/UCabc",
+            "PL abc",
+            "../../etc/passwd",
+        ] {
+            assert_eq!(
+                parse_playlist_id(not_a_playlist),
+                None,
+                "{not_a_playlist:?} carries no playlist id"
+            );
+        }
+    }
+
+    /// The import reads a bounded amount, however large the picked file is.
+    #[test]
+    fn an_oversized_import_is_refused_without_reading_it_all() {
+        assert_eq!(
+            read_bounded(&b"12345"[..], 5).expect("read"),
+            Some(b"12345".to_vec()),
+            "a file of exactly the limit is accepted"
+        );
+        assert_eq!(read_bounded(&b"123456"[..], 5).expect("read"), None);
+        assert_eq!(read_bounded(&b""[..], 5).expect("read"), Some(Vec::new()));
+        // An endless source is cut off at the limit instead of filling memory.
+        assert_eq!(
+            read_bounded(std::io::repeat(b'x'), 1024).expect("read"),
+            None
         );
     }
 

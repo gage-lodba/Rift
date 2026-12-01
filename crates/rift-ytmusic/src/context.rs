@@ -5,6 +5,9 @@ use std::sync::OnceLock;
 use serde_json::{json, Value};
 use tracing::warn;
 
+use crate::transport;
+use crate::wait::{SingleFlight, Turn};
+
 /// `InnerTube` client name for the `YouTube` Music web client.
 pub const CLIENT_NAME: &str = "WEB_REMIX";
 /// Numeric client id sent in the `X-YouTube-Client-Name` header.
@@ -41,7 +44,28 @@ pub(crate) fn set_home_for_test(url: &str) {
 /// Last-resort client version when the home page can't be scraped.
 pub(crate) const FALLBACK_VERSION: &str = "1.20240101.01.00";
 
-static CLIENT_VERSION: OnceLock<String> = OnceLock::new();
+/// The scraped client version, and the flight that keeps a cold cache to one
+/// scrape however many requests are waiting on it.
+///
+/// The two live together because they are one thing to a caller — "the version,
+/// fetched at most once at a time" — and because a test that installs a private
+/// cache must get a private flight with it: sharing the process-wide one would
+/// let a scrape for some other cache count as this one's.
+struct VersionCache {
+    value: OnceLock<String>,
+    scrape: SingleFlight,
+}
+
+impl VersionCache {
+    const fn new() -> Self {
+        Self {
+            value: OnceLock::new(),
+            scrape: SingleFlight::new(),
+        }
+    }
+}
+
+static CLIENT_VERSION: VersionCache = VersionCache::new();
 
 /// The cache [`client_version`] reads and writes.
 ///
@@ -53,7 +77,7 @@ static CLIENT_VERSION: OnceLock<String> = OnceLock::new();
 /// plumbing rather than a production parameter, for the same reason [`home`] is
 /// compile-time gated: nothing a user runs can point the client version
 /// somewhere else.
-fn client_version_cache() -> &'static OnceLock<String> {
+fn client_version_cache() -> &'static VersionCache {
     #[cfg(test)]
     if let Some(installed) = test_cache::installed() {
         return installed;
@@ -63,7 +87,7 @@ fn client_version_cache() -> &'static OnceLock<String> {
 
 /// A private client-version cache for one test, restored when it is dropped.
 #[cfg(test)]
-pub(crate) struct FreshClientVersionCache(Option<&'static OnceLock<String>>);
+pub(crate) struct FreshClientVersionCache(Option<&'static VersionCache>);
 
 #[cfg(test)]
 impl FreshClientVersionCache {
@@ -71,7 +95,7 @@ impl FreshClientVersionCache {
     pub(crate) fn install() -> Self {
         // Leaked because the accessor needs a `&'static`: one cell per test, not
         // one per request.
-        let fresh: &'static OnceLock<String> = Box::leak(Box::new(OnceLock::new()));
+        let fresh: &'static VersionCache = Box::leak(Box::new(VersionCache::new()));
         Self(test_cache::swap(Some(fresh)))
     }
 }
@@ -85,7 +109,7 @@ impl Drop for FreshClientVersionCache {
 
 #[cfg(test)]
 mod test_cache {
-    use super::OnceLock;
+    use super::VersionCache;
     use std::cell::RefCell;
 
     thread_local! {
@@ -96,17 +120,15 @@ mod test_cache {
         /// exists to remove. Safe because the transport tests drive the client
         /// on a current-thread runtime, so the install and the calls it wraps
         /// stay on one thread.
-        static INSTALLED: RefCell<Option<&'static OnceLock<String>>> = const { RefCell::new(None) };
+        static INSTALLED: RefCell<Option<&'static VersionCache>> = const { RefCell::new(None) };
     }
 
-    pub(super) fn installed() -> Option<&'static OnceLock<String>> {
+    pub(super) fn installed() -> Option<&'static VersionCache> {
         INSTALLED.with(|slot| *slot.borrow())
     }
 
     /// Point the accessor at `cache`, returning what it pointed at before.
-    pub(super) fn swap(
-        cache: Option<&'static OnceLock<String>>,
-    ) -> Option<&'static OnceLock<String>> {
+    pub(super) fn swap(cache: Option<&'static VersionCache>) -> Option<&'static VersionCache> {
         INSTALLED.with(|slot| slot.replace(cache))
     }
 }
@@ -128,21 +150,43 @@ pub fn context_object(visitor_data: &str, client_version: &str) -> Value {
 }
 
 /// Fetch and cache the current `WEB_REMIX` client version from the home page.
+///
+/// A cold cache is filled by one scrape however many requests arrive together:
+/// the first one scrapes, the rest wait for it and read what it cached. Before,
+/// each of N concurrent first requests fetched the home page for itself.
+///
+/// A scrape that finds no version is shared the same way — the requests that
+/// waited for it use the fallback for this call, exactly as the one that made
+/// it does, instead of queueing up to repeat a scrape that has just failed —
+/// and it is still not remembered (see [`resolve_client_version`]): the next
+/// request to find the cache empty scrapes again.
 pub async fn client_version(http: &reqwest::Client, user_agent: &str) -> String {
-    if let Some(v) = client_version_cache().get() {
-        return v.clone();
+    let cache = client_version_cache();
+    if let Some(version) = cache.value.get() {
+        return version.clone();
     }
-    let scraped = scrape(http, user_agent).await;
-    resolve_client_version(client_version_cache(), || scraped)
+    match cache.scrape.turn(|| cache.value.get().cloned()).await {
+        Turn::Ready(version) => version,
+        Turn::Lead(lead) => {
+            let scraped = scrape(http, user_agent).await;
+            let failure = scraped
+                .is_none()
+                .then(|| "the home page carried no client version".to_owned());
+            let version = resolve_client_version(&cache.value, || scraped);
+            lead.landed(failure);
+            version
+        }
+        Turn::Failed(_) => FALLBACK_VERSION.to_owned(),
+    }
 }
 
 /// Resolve the client version, caching only a *successful* scrape.
 ///
 /// A failed scrape must be retried rather than remembered: caching the fallback
 /// would pin a stale `clientVersion` for the process lifetime, and innertube
-/// rejects a stale version with 400 — which `Client::post` does not retry, since
-/// it rotates visitor data only on 403 — so every metadata command would fail
-/// until restart. Note that `OnceLock::get_or_init` alone is *not* enough here:
+/// rejects a stale version with 400 — which `Client::post` does not retry, a
+/// 400 being the server's verdict on the request rather than a failure of the
+/// moment — so every metadata command would fail until restart. Note that `OnceLock::get_or_init` alone is *not* enough here:
 /// it memoizes the init closure's `None` result too. The resolver is therefore
 /// only reachable once it has something worth caching.
 fn resolve_client_version(
@@ -161,53 +205,17 @@ fn resolve_client_version(
     }
 }
 
+/// One scrape of the home page for the client version; `None` for any failure.
+///
+/// The request and the bounded read are the shared ones in `transport` — the
+/// same request, consent cookie included, that the visitor scrape makes. Every
+/// way this can fail (transport, a non-success status, an oversized page, no
+/// version in it) has the same consequence here, the fallback for this call, so
+/// they are deliberately folded into `None`.
 async fn scrape(http: &reqwest::Client, user_agent: &str) -> Option<String> {
-    let resp = http
-        .get(home())
-        .header(reqwest::header::USER_AGENT, user_agent)
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?;
-    let body = read_capped(resp).await?;
+    let resp = transport::get_home_page(http, user_agent).await.ok()?;
+    let body = transport::read_home_page(resp).await.ok()?;
     extract_client_version(&body)
-}
-
-/// Largest home-page body the client-version scrape will buffer.
-///
-/// The same 2 MiB ceiling as the visitor scrape: the home page is a few hundred
-/// kilobytes, the request's 30 s timeout bounds *time* rather than *bytes*, and
-/// a broken or hostile server must not grow this buffer for as long as it keeps
-/// sending. Tests shrink the constant so the streaming bound can be exercised
-/// without moving megabytes through loopback.
-#[cfg(not(test))]
-const CLIENT_VERSION_MAX_BYTES: usize = 2 * 1024 * 1024;
-#[cfg(test)]
-const CLIENT_VERSION_MAX_BYTES: usize = 4 * 1024;
-
-/// Read the home page with a hard size ceiling, returning `None` if it is
-/// larger than [`CLIENT_VERSION_MAX_BYTES`].
-///
-/// Streaming (rather than `Response::text()`) is what makes the ceiling real:
-/// `reqwest` has no body limit of its own, and a chunked response declares no
-/// length at all. A declared length over the cap is rejected before the first
-/// byte, and the streamed count is checked too because a server can omit or lie
-/// about `Content-Length`.
-async fn read_capped(mut resp: reqwest::Response) -> Option<String> {
-    if let Some(declared) = resp.content_length() {
-        if declared > CLIENT_VERSION_MAX_BYTES as u64 {
-            return None;
-        }
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await.ok()? {
-        if body.len() + chunk.len() > CLIENT_VERSION_MAX_BYTES {
-            return None;
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Some(String::from_utf8_lossy(&body).into_owned())
 }
 
 /// The `"INNERTUBE_CONTEXT_CLIENT_VERSION":"…"` literal in the home page.
@@ -318,93 +326,18 @@ mod tests {
         );
     }
 
-    /// Serve `body` once, with an optional declared `Content-Length`.
+    /// A page under the cap is read whole and parsed exactly as before.
     ///
-    /// With no declared length the body is close-delimited, so `reqwest` cannot
-    /// learn its size from the headers: the streamed byte count is the only
-    /// bound (the same shape as a chunked response).
-    fn serve_body(body: Vec<u8>, declared: Option<u64>) -> String {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind loopback");
-        let port = listener.local_addr().expect("bound address").port();
-        std::thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            let mut head = Vec::new();
-            let mut buf = [0u8; 1024];
-            while head.len() < 16 * 1024 && !head.windows(4).any(|w| w == b"\r\n\r\n") {
-                match stream.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => head.extend_from_slice(&buf[..n]),
-                }
-            }
-            let length = declared.map_or_else(String::new, |n| format!("Content-Length: {n}\r\n"));
-            let _ = write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n{length}\
-                 Connection: close\r\n\r\n"
-            );
-            let _ = stream.write_all(&body);
-            let _ = stream.flush();
-        });
-        format!("http://127.0.0.1:{port}/")
-    }
-
-    fn test_http() -> reqwest::Client {
-        reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .expect("build test client")
-    }
-
-    /// The client-version scrape is a `GET` of the home page, so it needs the
-    /// same kind of body ceiling the visitor scrape has. A declared length over
-    /// the cap is refused before any of the body is buffered.
-    #[tokio::test]
-    async fn an_oversized_declared_client_version_body_is_refused() {
-        let declared = u64::try_from(CLIENT_VERSION_MAX_BYTES).expect("cap fits u64") + 1;
-        let url = serve_body(Vec::new(), Some(declared));
-        let resp = test_http()
-            .get(url)
-            .send()
-            .await
-            .expect("loopback response");
-        assert!(
-            read_capped(resp).await.is_none(),
-            "a declared oversized home page must not be buffered"
-        );
-    }
-
-    /// A response that declares no length (chunked or close-delimited) is the
-    /// case where `Response::text()` used to grow without bound; the streamed
-    /// count must stop it instead.
-    #[tokio::test]
-    async fn an_oversized_streamed_client_version_body_is_refused() {
-        let body = vec![b'x'; CLIENT_VERSION_MAX_BYTES + 64];
-        let url = serve_body(body, None);
-        let resp = test_http()
-            .get(url)
-            .send()
-            .await
-            .expect("loopback response");
-        assert!(
-            read_capped(resp).await.is_none(),
-            "the streamed body count must enforce the cap"
-        );
-    }
-
-    /// A page under the cap is still read whole and parsed exactly as before.
+    /// The body ceiling itself is `transport::read_home_page`'s, and its
+    /// oversized-page tests moved there with it; this is the scrape's own half —
+    /// what comes out of that read is the version.
     #[tokio::test]
     async fn a_normal_client_version_body_is_read_and_parsed() {
         let html = r#"<script>window["ytcfg"].set({"INNERTUBE_CONTEXT_CLIENT_VERSION":"1.20250101.00.00"});</script>"#;
-        let url = serve_body(html.as_bytes().to_vec(), None);
-        let resp = test_http()
-            .get(url)
-            .send()
+        let resp = transport::loopback::response_with(html.as_bytes().to_vec(), None).await;
+        let body = transport::read_home_page(resp)
             .await
-            .expect("loopback response");
-        let body = read_capped(resp).await.expect("a small page is read");
+            .expect("a small page is read");
         assert_eq!(
             extract_client_version(&body).as_deref(),
             Some("1.20250101.00.00")

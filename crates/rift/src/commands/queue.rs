@@ -36,8 +36,9 @@ impl BackendHandle {
         }
     }
 
-    /// Remove the track at `index` from the queue, advancing playback if it was
-    /// the playing track.
+    /// Remove the track at `index` from the queue. Removing the current track
+    /// advances playback to the one that took its slot only while playing or
+    /// loading; a paused or stopped transport stays silent and just points at it.
     pub fn queue_remove(&self, index: usize) {
         let outcome = {
             let mut core = self.inner.player.core.lock_safe();
@@ -48,6 +49,21 @@ impl BackendHandle {
             player::RemoveOutcome::EmitOnly => player::emit_queue(&self.inner, &self.inner.player),
             player::RemoveOutcome::PlayIndex(i) => {
                 let _ = player::play_index(&self.inner, i, None);
+            }
+            player::RemoveOutcome::SelectIndex(i) => {
+                // The removed track may still be loaded (paused) in the audio
+                // thread; `stop` unloads it and reports `Stopped`, and the new
+                // current track is announced without starting it.
+                let track = {
+                    let mut core = self.inner.player.core.lock_safe();
+                    core.duration = 0.0;
+                    core.queue.get(i).cloned()
+                };
+                player::stop(&self.inner);
+                if let Some(track) = track {
+                    self.inner.emit(crate::BackendEvent::Track(track));
+                }
+                player::emit_queue(&self.inner, &self.inner.player);
             }
             player::RemoveOutcome::Stop => {
                 player::stop(&self.inner);

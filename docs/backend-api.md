@@ -271,9 +271,9 @@ which older builds simply ignore):
 
 | Path | Contents |
 |---|---|
-| `library.json` | likes, playlists, recently played (`rift_types::Library`) |
-| `settings.json` | volume, discord_rpc, crossfade, update_notifications |
-| `playback.json` | last queue snapshot (restored stopped on next launch) |
+| `library.json` | likes, playlists, recently played (`rift_types::Library`); top-level fields this version does not know are kept and written back on every save |
+| `settings.json` | volume, discord_rpc, crossfade, update_notifications; unknown fields are kept and written back the same way |
+| `playback.json` | last queue snapshot (restored stopped on next launch); flushed on a clean quit |
 | `downloads/<safe stem>.m4a` | offline audio (presence == downloaded); the stem is `fetch::safe_stem(id)`, an injective `~xx` escape over `[a-z0-9_-]` |
 | `downloads/.names.json` | `stem -> id` ownership index for names that are not self-identifying (a capped/overlong stem, or a stem containing `_` that a pre-P5 fold could also produce); written atomically and pruned on load |
 | `*.json.bad`, `*.json.bad.N` | backup of an unusable (corrupt or unreadable) state file; the first copy keeps `*.json.bad`, later ones get numbered names so no backup is ever overwritten (see `util::load_json_with_parser` / `util::load_json_with_status`) |
@@ -291,7 +291,8 @@ for another id; an entry therefore marks an owned name, and `remove` leaves a
 `_` name owned by a different id alone. A transfer's temporary file is
 `<safe stem>.<claim token>.m4a.part`; `remove` invalidates the token, so a stale
 worker cannot publish over or delete the retry's part, and the next startup scan
-deletes any `.part` left by a crash. `Downloads::load` additionally keeps
+deletes any `*.m4a.part` left by a crash (only that pattern: another program's
+`*.part` in the folder is left alone). `Downloads::load` additionally keeps
 every existing non-empty `.m4a` stem and accepts the pre-P5 `_`-folded name
 (`fetch::legacy_safe_stem`, e.g. `a_b.m4a` for `a/b`) as a fallback, so an
 upgraded install's files stay playable without being renamed or deleted. A
@@ -430,9 +431,9 @@ generation its commit will assign (`anchor + 1`). See
 | Method | Signature | Notes |
 |---|---|---|
 | `queue_add` | `fn queue_add(&self, track: Track)` | appends (dedup by id); starts playback if idle |
-| `queue_play_next` | `fn queue_play_next(&self, tracks: Vec<Track>)` | insert after current; starts playback if idle |
+| `queue_play_next` | `fn queue_play_next(&self, tracks: Vec<Track>)` | puts the tracks right after the current one, in the order given: a new track is inserted, one already in the queue is **moved** there (the queue never holds a track twice; the playing track stays put); starts playback if idle |
 | `queue_move` | `fn queue_move(&self, from: usize, to: usize)` | reorder; emits `Queue` only if it moved |
-| `queue_remove` | `fn queue_remove(&self, index: usize)` | removes and continues playback appropriately |
+| `queue_remove` | `fn queue_remove(&self, index: usize)` | removes; if the current track was removed the one that took its slot plays only when the transport was playing/loading — paused/stopped stays silent (`Stopped`, new `Track` announced) |
 | `queue_jump` | `fn queue_jump(&self, index: usize)` | start the indexed track |
 | `queue_clear` | `fn queue_clear(&self)` | clears + stops; emits `Queue` |
 
@@ -444,9 +445,9 @@ Malformed indices are ignored / clamped exactly as before.
 |---|---|---|
 | `toggle_like` | `fn toggle_like(&self, track: Track)` | emits `Library` |
 | `create_playlist` | `fn create_playlist(&self, name: String) -> Result<Playlist, String>` | trims; `Err("playlist name cannot be empty")`; emits `Library` |
-| `import_yt_playlist` | `async fn import_yt_playlist(&self, url: String) -> Result<Playlist, String>` | network; accepts URL with `list=` or bare id; errors `"Couldn't find a playlist ID in that link."`, `"That playlist has no playable songs."`; emits `Library` |
+| `import_yt_playlist` | `async fn import_yt_playlist(&self, url: String) -> Result<Playlist, String>` | network; accepts a URL with a `list` query parameter (matched as a parameter, so `playlist=`/`shortlist=` do not count), a `/browse/VL…` link, or a bare id (letters, digits, `_`, `-`); pages through the whole playlist (100 rows per request) up to 1000 tracks; errors `"Couldn't find a playlist ID in that link."`, `"That playlist has no playable songs."`; emits `Library` |
 | `export_playlist` | `fn export_playlist(&self, id: String)` | **fire-and-forget**: native `rfd` Save dialog + write on the blocking pool; emits `Notice` on success, `Error` on write failure, nothing on cancel |
-| `import_playlist` | `fn import_playlist(&self)` | **fire-and-forget**: native `rfd` Open dialog; parses Rift JSON; emits `Library` + `OpenPlaylist` + `Notice` on success, `Error` on bad file, nothing on cancel |
+| `import_playlist` | `fn import_playlist(&self)` | **fire-and-forget**: native `rfd` Open dialog; reads at most 32 MiB (`"That file is too large to be a Rift playlist."` beyond that); parses Rift JSON; emits `Library` + `OpenPlaylist` + `Notice` on success, `Error` on bad file, nothing on cancel |
 | `delete_playlist` | `fn delete_playlist(&self, id: String)` | emits `Library` |
 | `rename_playlist` | `fn rename_playlist(&self, id: String, name: String)` | emits `Library` |
 | `move_playlist` | `fn move_playlist(&self, id: String, to: usize)` | emits `Library` only if it moved |
@@ -497,7 +498,7 @@ used to sit behind this one.
 
 | Method | Signature | Notes |
 |---|---|---|
-| `check_update` | `async fn check_update(&self) -> Result<rift_types::UpdateStatus, String>` | network; degrades to "latest unknown" instead of erroring; version from `env!("CARGO_PKG_VERSION")` = workspace version |
+| `check_update` | `async fn check_update(&self) -> Result<rift_types::UpdateStatus, String>` | network; degrades to "latest unknown" instead of erroring; version from `env!("CARGO_PKG_VERSION")` = workspace version; `UpdateStatus::url` is the release's own page only when the API names one under `https://github.com/<RELEASE_REPO>/releases/`, otherwise the project's `/releases/latest` (never a link taken from the response on trust) |
 | `set_update_notifications` | `fn set_update_notifications(&self, enabled: bool)` | persists |
 | `open_url` | `fn open_url(&self, url: String) -> Result<(), String>` | only well-formed absolute `http(s)` URLs (scheme + non-empty authority, no ASCII whitespace/control characters) — anything else is `Err`; `explorer.exe` on Windows (one argv element, no shell), `xdg-open` on Linux, `open` on macOS |
 
@@ -729,10 +730,14 @@ responsibility and has a native equivalent:
   (final change before a crash may not be flushed).
 * **OS media keys / now-playing** — preserved without the previous shell. Linux MPRIS, macOS
   MPNowPlayingInfoCenter need no extra input; Windows SMTC needs the window
-  `HWND` via `BackendConfig::media_hwnd`. Play/Pause/Toggle, Next, Previous and
-  Stop are routed through the same player methods as before; seek-style media
-  events are ignored exactly as they were. If the integration cannot start, the
-  backend logs and degrades (no panic).
+  `HWND` via `BackendConfig::media_hwnd`. Toggle, Next, Previous and
+  Stop are routed through the same player methods as before; the discrete Play
+  and Pause commands are idempotent (Pause never resumes, Play never pauses).
+  Seek requests are honoured: "set position" seeks to that position, "seek by"
+  and the amount-less fast-forward/rewind (±10 s) seek relative to the current
+  one, through the same code as `BackendHandle::seek`; a seek from either side
+  republishes the position to the OS session. If the integration cannot start,
+  the backend logs and degrades (no panic).
 * **Discord Rich Presence** — the RPC IPC is implemented in-repo by the
   `rift-discord` crate (official RPC protocol: named pipe / Unix socket, v1
   handshake, `SET_ACTIVITY`, clear; no OAuth/voice/chat commands). The transport
@@ -740,15 +745,20 @@ responsibility and has a native equivalent:
   a `PING` from Discord is answered with a `PONG` carrying the same payload,
   `PONG`/unknown opcodes are skipped, a frame carrying another command's nonce is
   skipped instead of being mistaken for the reply, and a `CLOSE` opcode is
-  reported with Discord's close code so the caller reconnects. On Unix the
+  reported with Discord's close code so the caller reconnects. Only a `FRAME`
+  body has to be JSON: control frames are handled as bytes, so an empty
+  keepalive or an opcode from a newer protocol revision cannot end a healthy
+  session. On Unix a candidate `discord-ipc-N` that belongs to another user is
+  skipped (the search order ends in shared directories such as `/tmp`). On Unix the
   socket carries a 250 ms read/write timeout, shorter than the backend's 500 ms
   per-command deadline, so a silent peer is an I/O error and the worker thread
   retires/reconnects normally instead of being abandoned. A Windows named pipe
   has no std timeout (an interruptible read needs unsafe FFI, which the crate
-  forbids), so the backend bounds that case: at most 3 stalled workers are
-  abandoned per session, then presence is disabled until restart (one warning),
-  rather than leaking a thread/socket per stall. An activity posted before the cap can
-  remain visible until Discord clears it or the app restarts (clearing needs a request). The backend
+  forbids), so the backend bounds that case: at most 3 abandoned workers may be
+  parked at once; at that cap presence pauses (one warning) rather than leaking
+  a thread/socket per stall, and it resumes when one of them ends (Discord quit
+  or restarted). An activity posted before the cap can remain visible until
+  Discord clears it (clearing needs a request). The backend
   keeps its dedicated thread, coalescing and 15 s/60 s pacing; enabled state
   comes from settings and `set_discord_rpc`. A track that restarts (repeat-one,
   replay) is detected as a same-identity `Track`; the presence is cleared, left

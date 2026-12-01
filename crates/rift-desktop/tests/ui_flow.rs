@@ -452,14 +452,26 @@ fn player_play_center(l: &screens::Layout) -> (f32, f32) {
     (play_x, player.y + 50.0)
 }
 
-/// Seek-bar point for `fraction` (`screens/chrome/player_bar.rs`: slider x=58, width 1044, 8 px thumb
-/// inset; y = 15 px into the player band).
+/// The x under a slider's thumb centre for `fraction`, mirroring
+/// `screens/cards/slider.rs`: the track is inset 2 px from the slider rect and
+/// the 8 px-radius thumb travels inside it. Dragging, painting and committing
+/// all use this one geometry.
+fn slider_point_x(slider_x: f32, slider_w: f32, fraction: f32) -> f32 {
+    const TRACK_INSET: f32 = 2.0;
+    const THUMB_R: f32 = 8.0;
+    let track_x = slider_x + TRACK_INSET;
+    let track_w = slider_w - TRACK_INSET * 2.0;
+    track_x + THUMB_R + (track_w - THUMB_R * 2.0) * fraction
+}
+
+/// Seek-bar point for `fraction` (`screens/chrome/player_bar.rs`: slider x=58, width 1044;
+/// y = 15 px into the player band).
 fn player_seek_point(l: &screens::Layout, fraction: f32) -> (f32, f32) {
     let player = l.player;
     let slider_x = player.x + 58.0;
     let slider_w = player.w - 58.0 - 58.0; // 1044 at the reference width
     (
-        slider_x + 8.0 + (slider_w - 16.0) * fraction,
+        slider_point_x(slider_x, slider_w, fraction),
         player.y + 15.0,
     )
 }
@@ -468,7 +480,7 @@ fn player_seek_point(l: &screens::Layout, fraction: f32) -> (f32, f32) {
 fn player_volume_point(l: &screens::Layout, fraction: f32) -> (f32, f32) {
     let player = l.player;
     let slider_x = player.right() - 16.0 - 110.0;
-    (slider_x + 8.0 + (110.0 - 16.0) * fraction, player.y + 50.0)
+    (slider_point_x(slider_x, 110.0, fraction), player.y + 50.0)
 }
 
 /// Player-bar like heart (`screens/chrome/player_bar.rs`: `meta_x` = cover.right + 10, then the text

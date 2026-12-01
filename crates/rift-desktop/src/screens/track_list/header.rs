@@ -15,9 +15,11 @@ use crate::ui::{Color, Icon, Id, Rect, Ui};
 /// `"N songs • H hr M min"` (or `"1 song • …"`), the collection subtitle.
 pub fn collection_meta_text(tracks: &[Track]) -> String {
     let total: u32 = tracks.iter().filter_map(|t| t.duration).sum();
-    let n = tracks.len();
-    let plural = if n == 1 { "" } else { "s" };
-    format!("{n} song{plural} • {}", fmt_total_duration(total))
+    format!(
+        "{} • {}",
+        crate::state::songs_label(tracks.len()),
+        fmt_total_duration(total)
+    )
 }
 
 /// Height of the `.collection-meta` line (13 px, line box 17).

@@ -727,7 +727,10 @@ impl Ui {
                 v = ((v - min) / style.step).round() * style.step + min;
             }
             v = v.clamp(min, max);
-            if (v - *value).abs() > f32::EPSILON {
+            // A non-finite bound value compares as "unchanged" (NaN - x is
+            // NaN), which would leave the slider stuck forever; any pointer
+            // position is a change from "not a number".
+            if !value.is_finite() || (v - *value).abs() > f32::EPSILON {
                 *value = v;
                 changed = true;
             }

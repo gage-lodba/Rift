@@ -113,7 +113,7 @@ impl BackendHandle {
         // page covers ~a dozen songs, so this attributes most of the catalog for
         // a handful of requests.
         let mut album_of: HashMap<String, (String, String)> = HashMap::new();
-        let album_ids: Vec<String> = page.albums.iter().map(|a| a.id.clone()).collect();
+        let album_ids = album_lookups(&page.albums, &songs);
         let pages = bounded_for_each(album_ids, |id| {
             let yt = self.inner.player.yt.clone();
             async move { yt.album(&id).await.ok() }
@@ -199,6 +199,26 @@ impl BackendHandle {
 /// back catalogue mostly misses their own album pages.
 const MAX_CREDIT_LOOKUPS: usize = 40;
 
+/// Cap on album-page lookups for the same backfill. An artist page lists a
+/// couple of dozen albums and singles at most today; the cap is what keeps
+/// "one request per album the page lists" bounded if that ever stops being
+/// true, the way [`MAX_CREDIT_LOOKUPS`] bounds the second pass.
+const MAX_ALBUM_LOOKUPS: usize = 40;
+
+/// The album pages worth fetching to attribute `songs`: none when every song
+/// already names its album, otherwise the page's albums up to
+/// [`MAX_ALBUM_LOOKUPS`].
+fn album_lookups(albums: &[AlbumSummary], songs: &[Track]) -> Vec<String> {
+    if songs.iter().all(|song| song.album.is_some()) {
+        return Vec::new();
+    }
+    albums
+        .iter()
+        .take(MAX_ALBUM_LOOKUPS)
+        .map(|album| album.id.clone())
+        .collect()
+}
+
 /// Run an async `task` over each item with at most [`MAX_INFLIGHT`] in flight at
 /// once, collecting the results (order not preserved). Keeps fan-out network
 /// work from overwhelming the upstream API.
@@ -226,4 +246,57 @@ where
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{album_lookups, MAX_ALBUM_LOOKUPS};
+    use rift_types::{AlbumSummary, Track};
+
+    fn song(id: &str, album: Option<&str>) -> Track {
+        Track {
+            id: id.into(),
+            title: id.into(),
+            artist: String::new(),
+            album: album.map(str::to_owned),
+            duration: None,
+            cover: String::new(),
+            artists: Vec::new(),
+            album_id: None,
+        }
+    }
+
+    fn album(id: usize) -> AlbumSummary {
+        AlbumSummary {
+            id: format!("album-{id}"),
+            name: String::new(),
+            cover: String::new(),
+            artist: String::new(),
+            artist_id: None,
+            year: None,
+            album_type: String::new(),
+        }
+    }
+
+    /// Album pages are fetched only to attribute songs that lack an album, and
+    /// never more than the cap however many the artist page lists.
+    #[test]
+    fn album_lookups_are_skipped_when_unneeded_and_capped_otherwise() {
+        let albums: Vec<AlbumSummary> = (0..MAX_ALBUM_LOOKUPS + 25).map(album).collect();
+
+        let attributed = [song("a", Some("One")), song("b", Some("Two"))];
+        assert!(
+            album_lookups(&albums, &attributed).is_empty(),
+            "nothing to attribute, nothing to fetch"
+        );
+        assert!(album_lookups(&albums, &[]).is_empty());
+
+        let mixed = [song("a", Some("One")), song("b", None)];
+        let lookups = album_lookups(&albums, &mixed);
+        assert_eq!(lookups.len(), MAX_ALBUM_LOOKUPS);
+        assert_eq!(lookups[0], "album-0", "in the page's own order");
+
+        let few: Vec<AlbumSummary> = (0..3).map(album).collect();
+        assert_eq!(album_lookups(&few, &mixed).len(), 3);
+    }
 }

@@ -95,13 +95,18 @@ pub fn view(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, area: Rec
             let resp = ui.text_input(rect, rename_id, draft, "Playlist name", &style);
             if resp.submitted {
                 let name = draft.trim().to_string();
-                if !name.is_empty() {
+                if name.is_empty() {
+                    // Same answer as the new-playlist box gives for the same
+                    // input: say why nothing happened and keep the editor open,
+                    // instead of closing as if the rename had gone through.
+                    actions.push(Action::Toast("Playlist name can't be empty.".into()));
+                } else {
                     actions.push(Action::RenamePlaylist {
                         id: id.to_string(),
                         name,
                     });
+                    commit = true;
                 }
-                commit = true;
             } else if resp.cancelled || resp.lost_focus {
                 // `lost_focus` is reported one frame after `Ui::end_frame`
                 // committed the blur (click into another widget / empty space).
@@ -147,13 +152,12 @@ pub fn view(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, area: Rec
         area.y + head_height(false)
     };
 
-    // Move the track list out of `State` for the frame: the header and rows need
-    // `&mut State` (cover requests), so borrowing it from `state.library` would
-    // conflict, and cloning every track per frame would allocate on the hot path.
-    // It goes back before returning (also on the empty early return below).
-    let tracks = std::mem::take(&mut state.library.playlists[index].tracks);
+    // Drawn straight from the library. The list used to be moved out of the
+    // state for the frame, which made this playlist look empty to every helper
+    // called while it was drawn — the pinned-download check for its own rows
+    // among them.
+    let tracks = &state.library.playlists[index].tracks;
     if tracks.is_empty() {
-        state.library.playlists[index].tracks = tracks;
         pages::empty(
             ui,
             area.x,
@@ -173,7 +177,7 @@ pub fn view(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, area: Rec
             x: area.x,
             y,
             w: area.w,
-            tracks: &tracks,
+            tracks,
             source: sources,
             id_key: &source,
         },
@@ -189,10 +193,9 @@ pub fn view(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, area: Rec
         state,
         actions,
         Rect::new(area.x, y, area.w, track_list::list_height(tracks.len())),
-        &tracks,
+        tracks,
         &opts,
     );
-    state.library.playlists[index].tracks = tracks;
 }
 
 #[cfg(test)]
@@ -239,6 +242,55 @@ mod tests {
             tracks: Vec::new(),
         }];
         state
+    }
+
+    /// End to end through the real view: inside a fully downloaded playlist the
+    /// rows' offline copies are pinned, so the "downloaded" check must not
+    /// remove one. This is the regression guard for drawing the list by
+    /// reference — while the view still moved the tracks out of the state for
+    /// the frame, the pin lookup saw an empty playlist and the click removed
+    /// the download.
+    #[test]
+    fn the_downloaded_check_inside_a_kept_offline_playlist_is_inert() {
+        use crate::screens::cards;
+        let _guard = menu::lock_for_tests();
+        let area = playlist_area();
+        for (fully_downloaded, expect_remove) in [(true, false), (false, true)] {
+            let mut state = state_with(3);
+            state.downloads.downloaded.insert("t0".into());
+            if fully_downloaded {
+                state.downloads.downloaded.insert("t1".into());
+                state.downloads.downloaded.insert("t2".into());
+            }
+            let mut sim = Sim::new();
+            let total = height(&mut sim.ui, &state, area.w, "pl");
+            let list_top = area.y + total - track_list::list_height(3);
+            // First row; right to left: 10 px padding, the 56 px actions tail,
+            // the duration column, then the 28 px download button.
+            let check = (
+                area.right()
+                    - 10.0
+                    - cards::TROW_ACTIONS_W
+                    - cards::TROW_GAP
+                    - cards::TROW_DUR_W
+                    - cards::TROW_GAP
+                    - cards::TROW_DL_W * 0.5,
+                list_top + cards::TROW_HEIGHT * 0.5,
+            );
+            let mut draw = |ui: &mut Ui, actions: &mut Vec<Action>| {
+                view(ui, &mut state, actions, area, "pl");
+                menu::layer(ui, actions);
+            };
+            sim.step(&mut draw);
+            let actions = sim.click(check, &mut draw);
+            let removed = actions.iter().any(
+                |a| matches!(a, Action::RemoveDownloads(ids) if ids == &vec!["t0".to_owned()]),
+            );
+            assert_eq!(
+                removed, expect_remove,
+                "fully_downloaded={fully_downloaded}: {actions:?}"
+            );
+        }
     }
 
     #[test]

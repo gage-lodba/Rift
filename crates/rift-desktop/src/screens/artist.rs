@@ -61,12 +61,7 @@ pub fn height(ui: &mut Ui, state: &State, width: f32, id: &str) -> f32 {
 
 /// Draw the artist profile at `area`.
 pub fn view(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, area: Rect, id: &str) {
-    // Move the page cache out of `State` for the frame: the avatar request and
-    // the row painters need `&mut State`, so borrowing `state.artist_page`
-    // directly would conflict. It goes back before returning.
-    let page = state.artist_page.take();
-    let Some(artist) = page.as_ref().filter(|page| page.id == id) else {
-        state.artist_page = page;
+    let Some(artist) = state.artist_page.as_ref().filter(|page| page.id == id) else {
         match state.page_error.as_deref() {
             Some(message) => {
                 pages::error_state(ui, actions, area.x, area.y, area.w, message);
@@ -120,20 +115,18 @@ pub fn view(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, area: Rec
     y += track_list::list_height(artist.tracks.len());
 
     // ---- albums / singles ----
-    // `album_grid` takes `&[AlbumSummary]`, so the two filtered views are
-    // collected. Album summaries are small (id/name/cover/artist strings) and a
-    // page has a handful of them.
-    let singles: Vec<rift_types::AlbumSummary> = artist
+    // Two filtered views of the same list, as references: `album_grid` takes
+    // anything that borrows as an `AlbumSummary`, so nothing is cloned per
+    // frame (a discography can be a few hundred summaries of four strings).
+    let singles: Vec<&rift_types::AlbumSummary> = artist
         .albums
         .iter()
         .filter(|a| a.album_type == "Single")
-        .cloned()
         .collect();
-    let albums: Vec<rift_types::AlbumSummary> = artist
+    let albums: Vec<&rift_types::AlbumSummary> = artist
         .albums
         .iter()
         .filter(|a| a.album_type != "Single")
-        .cloned()
         .collect();
     if !albums.is_empty() {
         y = pages::section(ui, area.x, y, area.w, "Albums");
@@ -149,7 +142,6 @@ pub fn view(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, area: Rec
         y += pages::CARD_GRID_MARGIN_BOTTOM;
     }
     let _ = y;
-    state.artist_page = page;
 }
 
 // ---------------------------------------------------------------------------
@@ -192,14 +184,13 @@ pub fn songs_height(ui: &mut Ui, state: &State, _width: f32, id: &str) -> f32 {
 
 /// Draw the artist's full song catalogue at `area` (`View::ArtistSongs`).
 pub fn songs_view(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, area: Rect, id: &str) {
-    // Move both caches out for the frame (the avatar request and row painters
-    // need `&mut State`); restore them before returning. The head height depends
-    // on the catalogue, so measure it first.
+    // The head height depends on the catalogue, so measure it first.
     let head_h = songs_head_height(state, id);
-    let page = state.artist_page.take();
-    let artist = page.as_ref().filter(|page| page.id == id);
-    let songs = state.artist_songs.take();
-    let catalogue = songs.as_ref().filter(|(cached_id, _)| cached_id == id);
+    let artist = state.artist_page.as_ref().filter(|page| page.id == id);
+    let catalogue = state
+        .artist_songs
+        .as_ref()
+        .filter(|(cached_id, _)| cached_id == id);
 
     let theme = ui.theme().clone();
 
@@ -244,8 +235,8 @@ pub fn songs_view(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, are
     if let Some((_, tracks)) = catalogue.filter(|(_, tracks)| !tracks.is_empty()) {
         let total: u32 = tracks.iter().filter_map(|t| t.duration).sum();
         let sub = format!(
-            "{} songs • {}",
-            tracks.len(),
+            "{} • {}",
+            crate::state::songs_label(tracks.len()),
             crate::state::fmt_total_duration(total)
         );
         meta_y = pages::page_sub(ui, meta_x, meta_y, meta_w, &sub);
@@ -295,8 +286,6 @@ pub fn songs_view(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, are
             );
         }
     }
-    state.artist_page = page;
-    state.artist_songs = songs;
 }
 
 #[cfg(test)]

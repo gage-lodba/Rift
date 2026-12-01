@@ -66,9 +66,16 @@ impl Default for Settings {
     }
 }
 
+/// The fields of `settings.json` this version reads.
+const SETTINGS_FIELDS: [&str; 4] = ["volume", "discord_rpc", "crossfade", "update_notifications"];
+
 pub struct SettingsStore {
     path: PathBuf,
     pub data: Settings,
+    /// Fields of `settings.json` this version does not know (a newer version's
+    /// settings, or a retired key such as `yt_dlp_path`); every save writes
+    /// them back instead of dropping them.
+    unknown: crate::util::UnknownFields,
     /// Preview mode: settings live in memory only; nothing touches disk, and
     /// the user's real settings.json is neither read nor overwritten.
     ephemeral: bool,
@@ -94,6 +101,7 @@ impl SettingsStore {
             return Self {
                 path,
                 data: Settings::default(),
+                unknown: crate::util::UnknownFields::new(),
                 ephemeral: true,
                 read_only: false,
                 load_warning: None,
@@ -101,6 +109,16 @@ impl SettingsStore {
             };
         }
         let (mut data, status) = crate::util::load_json_with_status::<Settings>(&path);
+        // Only a document that loaded has anything worth carrying: after a
+        // quarantine the file is gone, and a file that could not be read at all
+        // is never written to.
+        let unknown = if matches!(status, crate::util::LoadStatus::Loaded) {
+            std::fs::read(&path)
+                .map(|bytes| crate::util::unknown_fields(&bytes, &SETTINGS_FIELDS))
+                .unwrap_or_default()
+        } else {
+            crate::util::UnknownFields::new()
+        };
         let read_only = !status.may_overwrite();
         let load_warning = status.warning(&path);
         // A hand-edited settings.json can carry out-of-range values; clamp here
@@ -110,6 +128,7 @@ impl SettingsStore {
         Self {
             path,
             data,
+            unknown,
             ephemeral: false,
             read_only,
             load_warning,
@@ -131,10 +150,12 @@ impl SettingsStore {
         if self.ephemeral || self.read_only {
             return;
         }
-        self.writer
-            .write(self.path.clone(), "settings", self.data.clone(), |data| {
-                serde_json::to_vec_pretty(data).map_err(|e| e.to_string())
-            });
+        self.writer.write(
+            self.path.clone(),
+            "settings",
+            (self.data.clone(), self.unknown.clone()),
+            |(data, unknown)| crate::util::to_json_keeping_unknown(data, unknown),
+        );
     }
 
     /// The warning for a load that could not read `settings.json`, or `None`
@@ -382,6 +403,57 @@ mod tests {
         assert!(
             !dir.join("settings.json.bad").exists(),
             "an unknown legacy key must not make the file look corrupt"
+        );
+    }
+
+    /// A setting this version does not know — one a newer version added — is
+    /// still in the file after this version changes a setting and saves.
+    /// Before, any save (releasing the volume slider is enough) rewrote the
+    /// file from the four fields this version knows and dropped the rest.
+    #[test]
+    fn settings_from_a_newer_version_survive_a_save() {
+        let dir = TempDir::new("settings-unknown-fields");
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{
+                "volume": 0.5,
+                "discord_rpc": true,
+                "crossfade": 0.0,
+                "update_notifications": true,
+                "equalizer": {"preset": "flat", "bands": [0, 0, 0]},
+                "language": "fr"
+            }"#,
+        )
+        .unwrap();
+
+        let (mut store, writer) = temp_store(&dir);
+        store.set_volume(0.25);
+        assert!(writer.flush(), "the save must reach disk");
+
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("settings.json")).unwrap())
+                .expect("valid JSON");
+        assert_eq!(on_disk["equalizer"]["preset"], "flat");
+        assert_eq!(on_disk["language"], "fr");
+        assert_eq!(on_disk["volume"], 0.25, "and the change itself is saved");
+
+        // The rewritten file loads cleanly: no duplicated key, no quarantine.
+        let reloaded = temp_store(&dir).0;
+        assert!((reloaded.data.volume - 0.25).abs() < 1e-6);
+        assert!(reloaded.load_warning().is_none());
+        assert!(!dir.join("settings.json.bad").exists());
+    }
+
+    /// A file without unknown fields is written exactly as it always was.
+    #[test]
+    fn a_settings_file_without_unknown_fields_is_written_as_before() {
+        let dir = TempDir::new("settings-plain-format");
+        let (mut store, writer) = temp_store(&dir);
+        store.set_volume(0.75);
+        assert!(writer.flush());
+        assert_eq!(
+            std::fs::read(dir.join("settings.json")).unwrap(),
+            serde_json::to_vec_pretty(&store.data).unwrap()
         );
     }
 }

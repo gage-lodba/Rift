@@ -36,9 +36,14 @@ pub(crate) const MAX_FRAME_BYTES: u32 = 1024 * 1024;
 /// Write one frame: opcode and body length (both `u32` little-endian) followed by
 /// the JSON body, then flush.
 pub(crate) fn write(writer: &mut impl Write, opcode: Opcode, payload: &Value) -> Result<(), Error> {
-    let body = serde_json::to_vec(payload)?;
+    write_raw(writer, opcode, &serde_json::to_vec(payload)?)
+}
+
+/// Write one frame whose body is already encoded. Used to send a `PING`'s
+/// payload back unchanged, whatever it was.
+pub(crate) fn write_raw(writer: &mut impl Write, opcode: Opcode, body: &[u8]) -> Result<(), Error> {
     let length = u32::try_from(body.len())
-        .map_err(|_| Error::Protocol("outgoing JSON body is larger than u32".to_owned()))?;
+        .map_err(|_| Error::Protocol("outgoing frame body is larger than u32".to_owned()))?;
     if length > MAX_FRAME_BYTES {
         return Err(Error::Protocol(format!(
             "outgoing frame body is {length} bytes, over the {MAX_FRAME_BYTES}-byte limit"
@@ -47,17 +52,36 @@ pub(crate) fn write(writer: &mut impl Write, opcode: Opcode, payload: &Value) ->
 
     writer.write_all(&(opcode as u32).to_le_bytes())?;
     writer.write_all(&length.to_le_bytes())?;
-    writer.write_all(&body)?;
+    writer.write_all(body)?;
     writer.flush()?;
     Ok(())
 }
 
-/// Read one frame, returning its raw opcode and parsed JSON body.
+/// One frame as it came off the wire: the opcode and the body, not yet decoded.
 ///
-/// The opcode is returned as a raw `u32` rather than an [`Opcode`] because
-/// Discord may send other documented opcodes (PING/PONG); callers validate the
-/// ones they expect.
-pub(crate) fn read(reader: &mut impl Read) -> Result<(u32, Value), Error> {
+/// The body is decoded by whoever knows the opcode calls for JSON
+/// ([`RawFrame::json`]). Decoding it here, before the opcode was looked at,
+/// made every frame's body a JSON document by fiat: a keepalive with an empty
+/// payload or an opcode from a newer protocol revision failed the read, and
+/// with it a connection that had nothing wrong with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RawFrame {
+    /// The raw opcode. Not an [`Opcode`], because Discord may send opcodes this
+    /// client does not know; callers match the ones they expect.
+    pub(crate) opcode: u32,
+    /// The body bytes, at most [`MAX_FRAME_BYTES`].
+    pub(crate) body: Vec<u8>,
+}
+
+impl RawFrame {
+    /// Decode the body as JSON.
+    pub(crate) fn json(&self) -> Result<Value, Error> {
+        Ok(serde_json::from_slice(&self.body)?)
+    }
+}
+
+/// Read one frame: its opcode and its undecoded body.
+pub(crate) fn read(reader: &mut impl Read) -> Result<RawFrame, Error> {
     let mut header = [0u8; 8];
     reader.read_exact(&mut header)?;
 
@@ -71,8 +95,7 @@ pub(crate) fn read(reader: &mut impl Read) -> Result<(u32, Value), Error> {
 
     let mut body = vec![0u8; length as usize];
     reader.read_exact(&mut body)?;
-    let value = serde_json::from_slice(&body)?;
-    Ok((opcode, value))
+    Ok(RawFrame { opcode, body })
 }
 
 #[cfg(test)]
@@ -99,9 +122,9 @@ mod tests {
         );
         assert_eq!(&wire[8..], body.as_slice(), "UTF-8 JSON body");
 
-        let (opcode, value) = read(&mut wire.as_slice()).expect("read");
-        assert_eq!(opcode, Opcode::Handshake as u32);
-        assert_eq!(value, payload);
+        let frame = read(&mut wire.as_slice()).expect("read");
+        assert_eq!(frame.opcode, Opcode::Handshake as u32);
+        assert_eq!(frame.json().expect("a JSON body"), payload);
     }
 
     #[test]
@@ -135,7 +158,11 @@ mod tests {
         wire.extend_from_slice(&1u32.to_le_bytes());
         wire.extend_from_slice(&4u32.to_le_bytes());
         wire.extend_from_slice(b"nope");
-        let error = read(&mut wire.as_slice()).expect_err("invalid JSON must fail");
+        // Reading the frame succeeds — the framing is intact — and decoding the
+        // body is what fails, for the caller that asked for JSON.
+        let frame = read(&mut wire.as_slice()).expect("the frame itself is well-formed");
+        assert_eq!(frame.body, b"nope");
+        let error = frame.json().expect_err("invalid JSON must fail");
         assert!(
             format!("{error}").to_lowercase().contains("json"),
             "the error must mention JSON: {error}"

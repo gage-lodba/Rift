@@ -84,19 +84,40 @@ fn main() {
         );
     }
 
-    let page = raw::playlist_page(&load("playlist.json"));
-    let (name, pl, cont) = (page.name, page.tracks, page.continuation);
+    let channel =
+        raw::artist_page(&load("channel.json"), "UC6p2LoBqhyv0tqCQlafDJ7Q").expect("channel page");
     println!(
-        "== playlist: {name:?} tracks={} items={} next_page={} ==",
-        pl.len(),
-        page.items_seen,
-        cont.is_some()
+        "== channel: {:?} subs={:?} image={:?} description={:?} tracks={} albums={} showall={:?} ==",
+        channel.name,
+        channel.subscribers,
+        channel.image,
+        channel.description,
+        channel.tracks.len(),
+        channel.albums.len(),
+        channel.tracks_playlist_id
     );
-    for t in pl.iter().take(5) {
+
+    // The first page of a one-page playlist, the first page of a long one, and
+    // the response to the long one's continuation token.
+    for fixture in [
+        "playlist.json",
+        "playlist_long.json",
+        "playlist_continuation.json",
+    ] {
+        let page = raw::playlist_page(&load(fixture));
+        let (name, pl, cont) = (page.name, page.tracks, page.continuation);
         println!(
-            "   {} | {} | {} | {:?}",
-            t.id, t.title, t.artist, t.duration
+            "== {fixture}: {name:?} tracks={} items={} next_page={} ==",
+            pl.len(),
+            page.items_seen,
+            cont.is_some()
         );
+        for t in pl.iter().take(5) {
+            println!(
+                "   {} | {} | {} | {:?}",
+                t.id, t.title, t.artist, t.duration
+            );
+        }
     }
 
     let credits = raw::track_credits(&load("next.json"), "khnokW3Mw24");

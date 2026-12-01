@@ -374,8 +374,10 @@ renders it. The full mapping is `docs/controller-notes.md` §4 (Action→command
 
 ### 4.5 State ownership rules
 
-- Screens receive `&mut State` for UI-local/transient state but **never call the backend**
-  and never mutate backend mirrors directly; intent crosses the boundary only as `Action`.
+- Views receive `&mut State` for UI-local/transient state (text-edit drafts) but **never
+  call the backend** and never mutate backend mirrors directly; intent crosses the boundary
+  only as `Action`. The shared drawing helpers they call take `&State`, and lists are drawn
+  by reference — never moved out of the state for the frame (§5.4, "State and actions").
 - Cross-frame UI state (scroll offsets, text-input contents, focus, popup identity, cover
   texture cache) lives in `State` / `Ui` memory keyed by **stable ids**, not in widgets.
 - Anything that survives a restart belongs to the backend data directory, not the UI
@@ -471,9 +473,11 @@ pub use player::AudioStream;
 
 | Path | Owns |
 |---|---|
-| `crates/rift-ytmusic/src/client.rs` | transport (`Client::post`), typed endpoints, response-size cap, 403 rotation, loopback transport tests |
-| `crates/rift-ytmusic/src/context.rs` | `WEB_REMIX` client constants, context object, client-version scrape/cache |
-| `crates/rift-ytmusic/src/identity.rs` | visitor-data pool, home-page scrape, ban/eviction, test seeding/gate |
+| `crates/rift-ytmusic/src/client.rs` | `Client::post` (403 rotation + one transient retry), typed endpoints, response-size cap, loopback transport tests |
+| `crates/rift-ytmusic/src/context.rs` | `WEB_REMIX` client constants, context object, client-version scrape/cache (single-flight) |
+| `crates/rift-ytmusic/src/identity.rs` | visitor-data pool, home-page scrape (single-flight), ban/eviction, test seeding/gate |
+| `crates/rift-ytmusic/src/transport.rs` | shared HTTP plumbing: Firefox UA, consent cookie, the home-page request + bounded read, `read_body`, `api_error`, `single_line_excerpt` |
+| `crates/rift-ytmusic/src/wait.rs` | runtime-free async helpers: `SingleFlight` (one bootstrap fetch shared by concurrent cold callers) and `pause` (retry timer); tokio is only a dev-dependency of this crate |
 | `crates/rift-ytmusic/src/params.rs` | `SearchFilter` → protobuf `params` constants (protocol constants, don't edit casually) |
 | `crates/rift-ytmusic/src/parse.rs` | tolerant JSON → `rift_types` parsers (`tracks`, `artists`, `albums`, `album_page`, `artist_page`, `playlist_page`, `track_credits`) |
 | `crates/rift-ytmusic/src/player.rs` | JS-less resolver: `ClientConfig` table, `CHAIN`, `AudioStream`, `resolve` |
@@ -500,11 +504,23 @@ pub use player::AudioStream;
   `{client: {clientName: "WEB_REMIX", …}, request, user}` context. Headers include
   `X-YouTube-Client-Name: 67`, `X-YouTube-Client-Version`, `X-Goog-EOM-Visitor-Id`, and
   `Cookie: SOCS=CAISAiAD`.
-- `Client::post` makes at most **two** attempts: a 403 evicts the visitor and retries once
-  with the next pool id; every other status is final. 403 is handled *before* body parsing
+- `Client::post` makes at most **three** requests, from two separate one-shot budgets: a 403
+  evicts the visitor and repeats once with the next pool id, and a transient failure
+  (`is_transient`: a transport error that failed *fast*, 429 or 5xx) repeats once after
+  `TRANSIENT_RETRY_DELAY` (400 ms). A **timeout is not transient** — the request already
+  used the client's whole wait (5 s connect / 30 s total) in front of a spinner, so
+  repeating it would only double that. If the repeat fails transiently too, the caller gets
+  the *first* error. Every other status is final. 403 is handled *before* body parsing
   (YouTube sometimes answers with an HTML block page). Responses are size-capped
   (`MAX_RESPONSE_BYTES` = 32 MiB release; enforced against both `Content-Length` and the
   streamed count because chunked/decompressed bodies declare no length).
+- **Cold start is single-flight.** The client version and the visitor id are each fetched by
+  one home-page request however many calls are waiting (`wait::SingleFlight`). Callers that
+  waited take that fetch's outcome, including its failure (the fallback version for this
+  call; `Error::Bootstrap` for the visitor id, which `Client::post` treats as transient).
+  Nothing is remembered: the next call that finds the cache/pool empty fetches again. The
+  home-page request itself is built once, in `transport::get_home_page`, so the two scrapes
+  cannot drift apart again (one used to go out without the consent cookie).
 - **Parsing** (`parse.rs`) is deliberately tolerant: skip unknown renderers, warn when
   rows were present but nothing parsed. Two rules to preserve: (a) typed UGC video rows
   (`musicVideoType == "MUSIC_VIDEO_TYPE_UGC"`) and "Video"/"Episode" badge rows are
@@ -513,6 +529,15 @@ pub use player::AudioStream;
   known path or match the requested id. Playlist pages carry `items_seen` (counts filtered
   rows too) so a fully-filtered page is not mistaken for the end; preserve every stop
   condition in the pagination loop.
+  Playlist pagination (recorded 2026-11-27): the first page's shelf lists 100 rows and then a
+  `continuationItemRenderer` (`continuationEndpoint.continuationCommand.token`); the response
+  to that token is `onResponseReceivedActions[0].appendContinuationItemsAction.continuationItems`
+  (rows, plus the next `continuationItemRenderer` while more remain). Rows and token are read
+  from the same array (`page_rows`). `sectionListRenderer.continuations[..].nextContinuationData`
+  is a different continuation (it answers with no rows) and is only a fallback. Until this
+  was read, every playlist and artist catalog stopped at its first 100 rows. Artist pages
+  carry `musicImmersiveHeaderRenderer`; a plain uploader channel carries
+  `musicVisualHeaderRenderer` and parses to name/avatar/subscribers with no tracks or albums.
 - Credit backfill (`track_credits`, plus album/artist lookups in
   `crates/rift/src/commands/search.rs`) is bounded (`MAX_CREDIT_LOOKUPS = 40`, ≤8 in
   flight) and can take seconds for an artist page — that is expected, not a hang.
@@ -562,6 +587,16 @@ pub use player::AudioStream;
   `410` means expiry → re-resolve **once** and resume only if the new stream is provably
   the same media (`itag`, MIME, matching length); completion requires a verified total;
   in-memory playback is capped at `MAX_MEMORY_BYTES = 256 MiB`.
+- **Transient failures resume in place.** A dropped connection, a body that ends early and
+  `408`/`429`/`5xx` are `AttemptError::Transient`: wait (`TRANSIENT_RETRY_DELAYS`), then
+  request the next range at `sink.len()`. Bounded twice — retries since the transfer last
+  gained `NO_PROGRESS_MIN_BYTES` may not exceed the delay table, and
+  `MAX_TRANSIENT_RETRIES = 12` caps the whole transfer. Timeouts are deliberately *not*
+  transient (the no-progress window owns slow links); any other status fails the attempt.
+- **Stale fetches are dropped, not finished.** Both playback fetch sites run under
+  `util::until_abandoned` (`ABANDON_POLL = 250 ms`): a normal play is abandoned when
+  `core.generation` moved, a crossfade prefetch when its hold is `Stale`. Don't add a
+  fetch site that runs to completion and discards the bytes afterwards.
 - `fetch_to_path` writes the caller's `.part` path and **never renames** it — the download
   worker owns publication (a per-claim `<safe_stem>.<attempt>.m4a.part` →
   `<safe_stem>.m4a` on success, delete on failure).
@@ -605,6 +640,9 @@ cargo run -p rift-ytmusic --example resolve_stream -- <video-id> [<video-id>…]
 cargo run -p rift --example native_probe                    # playback fetch -> decode
 cargo run -p rift --example download_probe                  # real worker: progress, restart replay
 cargo run -p rift --example smoke -- "daft punk get lucky"  # search -> fetch -> decode
+cargo run -p rift-ytmusic --example capture -- browse <browse-id> <out.json>             # raw page + parse summary
+cargo run -p rift-ytmusic --example capture -- playlist <playlist-id> <out-dir> [pages]  # raw pages + per-page rows/token
+cargo run -p rift-ytmusic --example dump_more -- <playlist-id> [limit]                   # end-to-end track count
 cargo test -p rift-desktop --features backend --test live_backend -- \
   --ignored --nocapture --test-threads=1 live_native_playback_download_progress_and_offline_restart
 ```
@@ -615,9 +653,13 @@ return `206` too (the check that catches offset-gated clients). Fixture tooling:
 `cargo run -p rift-ytmusic --example fixture_report` and
 `cargo run -p rift-ytmusic --example prune_fixture -- <capture.json> <kind> <fixture.json>`
 (kinds: `tracks`, `artists`, `albums`, `album`, `artist`, `playlist`, `next`) — it re-parses
-the original and the compacted document and refuses to write unless they agree. Committed
-fixtures must stay clean (no `googlevideo`, `signatureCipher`, `visitorData`
-`X-Goog-Visitor-Id`; URLs are `https://example.invalid/…`) — a test asserts this.
+the original and the compacted document and refuses to write unless they agree.
+`prune_fixture … playlist …` accepts a first page or a continuation response and refuses to
+write unless name, continuation token, row count and tracks all match the original. Committed
+fixtures must stay clean (no `googlevideo`, `signatureCipher`, `visitorData`,
+`X-Goog-Visitor-Id`, `responseContext`); `no_fixture_carries_signed_urls_or_session_data`
+scans every file in `tests/fixtures/`. The player fixture additionally uses
+`https://example.invalid/…` URLs.
 
 #### Invariants, with the reasons
 
@@ -625,15 +667,20 @@ fixtures must stay clean (no `googlevideo`, `signatureCipher`, `visitorData`
    token/BotGuard, no HLS/SABR. Cipher-only formats are `NoAudioFormat`; the fix is a
    better client row, not a solver.
 2. **Ranged GETs are mandatory**, and a mid-download `200` is corruption, not a resume.
-3. **One visitor rotation per resolve / per `Client::post`.** Retry loops burn the pool
-   and hammer the endpoint.
+3. **One visitor rotation and one transient retry per `Client::post`; one rotation per
+   resolve.** Each is a one-shot budget (three metadata requests at most). Retry loops burn
+   the pool and hammer the endpoint.
 4. **Never cache a failed client-version scrape** — the fallback is per-call; caching it
    poisons every later request with a 400.
 5. **Empty `__Secure-YEC` must fall through** to the page's `visitorData` literal.
 6. **A new client row needs the full ranged-GET proof**, not just "it resolves".
-7. **Never `find_all(...).first()`** for a layout decision (keys are alphabetical).
+7. **Never `find_all(...).first()`** for a layout decision (keys are alphabetical). A header
+   that is not at a known path is taken only when it is the only candidate in the document
+   (`header_of`).
 8. **A zero-parsed playlist page may not be empty**; use `items_seen` and preserve every
-   pagination stop condition.
+   pagination stop condition. The token that continues a playlist is the
+   `continuationItemRenderer` listed with its rows; never prefer the section list's
+   `nextContinuationData`.
 9. **Signed URLs expire** — never persist one; one identity-checked re-resolve on 403/410.
 10. **Publish only complete, verified files** (`.part` + rename, non-empty, byte count ==
     verifiable total).
@@ -805,8 +852,10 @@ UI-thread safe.
   `State(Loading)` → `Queue`, and spawns a fetch (offline first). The whole track is
   downloaded into memory and handed to the audio thread; `Playing` commits only after the
   decode acks (10 s bound), and stale fetch/decode results are discarded by generation.
-  Failures auto-skip (budget = queue length, then stop with an `Error`); a direct jump
-  resets the budget.
+  Failures auto-skip within `should_skip_after_failure`'s budget — the smaller of
+  `MAX_CONSECUTIVE_FAILURES = 5` and the queue length, and no skip at all under
+  repeat-one (the "next" track is the failed one) — then stop with an `Error`; a direct
+  jump or a successful play resets the budget.
 - **Play identity.** Audio events carry the generation the audio was started for
   (`AudioCmd::Play` sends `core.generation`; a crossfade sends `anchor + 1`, the
   generation `commit_crossfade` assigns). The manager drops
@@ -815,6 +864,28 @@ UI-thread safe.
   left cannot move the bar, correct the length, arm a crossfade or advance the
   queue. `play_tracks`/`play_track` install the replacement queue and
   validate/claim the start index in one critical section (`prepare_play_index`).
+- **Seek identity.** `AudioCmd::Seek(secs, epoch)` carries `core.seek_epoch`, and every
+  `AudioEvent::Position(pos, play_id, epoch)` echoes the last epoch the audio thread has
+  applied. `apply_position_tick` drops a tick whose epoch is behind the core's: `seek`
+  moves `core.position` at once, so a tick measured before the thread saw the seek would
+  otherwise flick the bar back and could arm a crossfade for a window the seek just left.
+  The epoch survives a wait for an output device (`audio::Deferred`).
+- **A decode ack that times out retires its play.** `await_decode_ack` sends
+  `StopIfPlaying(play_id)` before reporting the failure: the `Play` is still queued on a
+  slow audio thread and would otherwise start under a UI that already says Stopped.
+- **Snapshots are emitted in the order they were taken.** `emit_queue` takes
+  `last_session` *before* snapshotting and holds it through the persist hand-off and the
+  emit; library broadcasts go through `BackendInner::emit_library(&LibraryStore)`, which
+  takes the locked store on purpose — call it with the library lock still held. Both
+  sends are non-blocking channel pushes. Snapshot-under-lock then emit-after-unlock lets
+  an older snapshot be sent last and stick until the next unrelated event; don't
+  reintroduce that shape.
+- **A deferred crossfade keeps what it downloaded.** When the prefetch finishes but cannot
+  start (paused, or the position left the overlap window) the pick stays pinned and its
+  bytes go into `PlayerShared::prefetched` (`PrefetchSlot`, one track). The hard start
+  that follows takes them (`take_for`) instead of downloading the same track again; a
+  start of any other track, a newer prefetch, or `stop` drops them. Lock order: take
+  `prefetched` alone, or last under `core` — never `core` while holding it.
 - **Crossfade** (0..=12 s, 0 = hard cut) arms once per generation when `Playing`,
   repeat ≠ `One`, the duration is known and the remaining time is inside the window.
   It pins the next index (`pending_next`), prefetches it, and commits only while that
@@ -822,8 +893,25 @@ UI-thread safe.
   invalidation (skip, pause, repeat/shuffle/queue edit, backward seek, slow prefetch)
   falls back to a hard cut at the natural end. Preserve these gates when changing playback.
 - Shuffle keeps an ordered played-set/history covering every track once before repeating;
-  Previous walks it; every queue mutation remaps history (`remap_history`) and clears a
-  stale `pending_next`. Pure mutations live in `player/queue.rs`.
+  Previous walks it; every queue mutation remaps history (`remap_history`) and drops a
+  stale `pending_next`. Pure mutations live in `player/queue.rs`. The queue never holds a
+  track twice: `append_tracks` drops an already-queued id, and `insert_next` ("Play next")
+  **moves** an already-queued track to right behind the playing one instead of ignoring it
+  (it reuses `move_in_queue`, so the track keeps its played/unplayed status).
+- **A crossfade pick is a reservation, and a reservation that does not play is handed
+  back.** `nav::reserve_next` draws the pick, pins it, and records whether the draw
+  *appended* it to the history (`pending_next_appended`) or only stepped the cursor onto an
+  older entry. While the pin is live the cursor names the reserved pick and the playing
+  track is the entry right before it; with no pin the cursor **always** names the playing
+  track. Every path that drops the pin unplayed calls `nav::release_pending_pick` —
+  `cycle_repeat`, `cancel_playback`, `pick_prev`, `prepare_play_index` (before the anchor),
+  `claim_play`, the three queue edits (before they renumber), a cancelled/orphaned
+  crossfade ack — which steps the cursor back and removes an appended entry. A plain
+  `pending_next = None` there leaves a track that never played in the played set (it is
+  skipped for the rest of the cycle) and the cursor on the wrong track (Previous then
+  restarts the current one). The one deliberate exception is a target that **failed to
+  decode**: it stays marked as played so the cycle does not redraw a broken track at once.
+  `player/tests.rs`' model test asserts the cursor rule after every random command.
 - `announce_track` (after `Playing`) adopts the decoded duration when metadata had none
   (rejects ≤0 or >24 h), writes it back to the queue row, backfills credits over the
   network, re-emits `Track`/`Queue`, records `recently_played` (cap 30) and emits
@@ -838,8 +926,9 @@ UI-thread safe.
   `${XDG_DATA_HOME:-~/.local/share}/dev.jerimiah.rift`; macOS
   `~/Library/Application Support/dev.jerimiah.rift`.
 - Files: `library.json` (`liked`, `playlists`, `recently_played`), `settings.json`
-  (`volume`, `discord_rpc`, `crossfade`, `update_notifications`; unknown legacy keys such
-  as `yt_dlp_path` are ignored — **do not add `deny_unknown_fields`**), `playback.json`
+  (`volume`, `discord_rpc`, `crossfade`, `update_notifications`; unknown keys — a legacy
+  `yt_dlp_path`, or a setting a newer version added — are not read, and are **written
+  back** on every save; **do not add `deny_unknown_fields`**), `playback.json`
   (last queue snapshot, restored **stopped**, best-effort), `downloads/<safe stem>.m4a`
   (see "Downloads and offline" for the encoding and legacy readability),
   `downloads/.names.json` (the `stem -> id` index for names that are not
@@ -860,6 +949,29 @@ UI-thread safe.
   snapshot for every write queued before it has been attempted) and shutdown flushes. A
   failed write is logged, recorded (last file/reason + count) and surfaced as one
   coalesced `Error` toast per burst by a backend watchdog; it is not retried.
+- **`playback.json`** stays on the lighter `Persister` (one thread, serialization off the
+  caller, identical payloads dropped). It is still best-effort against a crash, but a
+  clean quit calls `Persister::flush(PERSIST_FLUSH_TIMEOUT)` from the shutdown barrier so
+  the last queue change before closing is not lost, and a snapshot that fails to
+  serialize is skipped (the previous file stays) rather than written as an empty file.
+- **Orphaned temp files** (`.<file>.<pid>-<n>.tmp`, left when a run died between create
+  and rename) are swept at startup from the data directory and `downloads/` by
+  `util::sweep_stale_temp_files`, once they are a minute old (a live write keeps its temp
+  for milliseconds; the age rule protects a second running instance). Nothing else ever
+  reuses or removes those names. Preview mode does not sweep.
+- **Unknown top-level fields survive a save** (`util::UnknownFields`): `library.json` and
+  `settings.json` keep the root fields this version does not know and
+  `to_json_keeping_unknown` writes them back, so running an older build once does not
+  delete what a newer one added. A field the data itself serializes always wins (a field
+  can never appear twice — a reload would call that corrupt), and with nothing to carry
+  the bytes are exactly `to_vec_pretty(data)`. Only the root is covered: an unknown field
+  *inside* a track or playlist row is still dropped (keeping it needs a field on the
+  public `rift_types` rows). When you add a root field, add it to `LIBRARY_FIELDS` /
+  `SETTINGS_FIELDS` too.
+- **Playlist ids are repaired at load**: a blank id, or an id an earlier playlist already
+  holds, gets a new one (`rekey_unusable_playlist_ids`; the first holder keeps its id,
+  nothing is dropped, the result is saved). Every operation addresses a playlist by id,
+  and `delete_playlist` on a shared id removed both.
 - **Corruption:** a JSON parse failure, invalid UTF-8, or a read error that is not
   `NotFound` moves the file to `<name>.json.bad`, then `.bad.1`, `.bad.2`, … (never
   overwriting an earlier backup) and loads defaults; the store stays writable because the
@@ -868,7 +980,10 @@ UI-thread safe.
   toast names it. See `docs/backend-api.md` §4 and `util::LoadStatus`.
 - Preview mode (`RIFT_PREVIEW` in a debug build) keeps settings/library in memory only,
   never writes `playback.json`, and no-ops network/playback commands, so placeholder rows
-  cannot corrupt real user data.
+  cannot corrupt real user data. It also leaves the offline folder exactly as it found it:
+  `Downloads::load_as(dir, false)` scans without creating the directory, removing leftover
+  scratch/empty files or rewriting `.names.json`, and the startup temp-file sweep is skipped.
+  A new startup step that tidies the profile needs the same guard.
 
 #### Downloads and offline
 
@@ -890,8 +1005,8 @@ UI-thread safe.
   produce one, and publishing refuses to replace a non-empty final file.
 - Transfer: the job claims a track atomically (`begin()`; a second claim returns `false`),
   `stream::fetch_to_path` writes that claim's `<safe_stem>.<attempt>.m4a.part` with a
-  `progress(received, total)` callback and never renames, then the worker records any owned
-  name and renames to
+  `progress(received, total)` callback and never renames, then the worker — after every
+  publish refusal check — records any owned name and renames to
   `<safe_stem>.m4a` on success (never over a non-empty file, never creating a second name
   when a legacy copy exists) or deletes the `.part` on failure. Each claim has a token and
   its own part path; `remove` invalidates the token, so a stale worker cannot move progress,
@@ -905,24 +1020,48 @@ UI-thread safe.
   work). `begin` clears the tombstone (a retry is allowed);
   `finish`/`fail`/`mark_failed`/`set_progress` ignore a tombstoned id; `state()` filters
   them out. The worker re-checks the tombstone before and after its rename, so a canceled
-  transfer publishes nothing and emits no error.
+  transfer publishes nothing and emits no error. It also stops the work itself: the batch
+  loop skips a queued track whose claim token is no longer current, and an in-flight
+  transfer is dropped within `ABANDON_POLL = 250 ms` (`until_abandoned` races
+  `stream::fetch_to_path` against `is_current_attempt`). Workers take their token from
+  `begin_claim` (claim + token under one lock acquisition), and a failure reported by a
+  worker whose token is stale is a silent `Canceled`, never a toast or a requeue.
 - Retry exists only for **kept-offline** playlists (`playlist_fully_downloaded`): up to 5
   passes with 0/30 s/1 m/2 m/4 m delays (capped), one coalesced toast, and an
   `is_online()` short-circuit that gives up while offline. Other failures fail immediately
   with a toast; gave-up ids stay in `failed` so the row offers retry, and re-claiming
-  clears that mark.
+  clears that mark. The pass carries each failure as `FailedAttempt = (Track, token)` and
+  every give-up calls `mark_failed_attempt(id, token)` — never an id-only mark, which
+  would fail a newer attempt the user started by hand during the backoff (the id-only
+  `mark_failed`/`claim_token` are `#[cfg(test)]`).
+- **Three transfers at a time, across every batch**: each batch holds a
+  `Downloads::transfer_permit()` (`MAX_CONCURRENT_DOWNLOADS = 3`) only while a track is
+  transferring; playback fetches never take a slot. The first pass also probes
+  reachability on the 1st and every 5th consecutive failure (`offline_probe_due`) and, when
+  offline, fails the rest of the batch at once with the single offline notice.
 - **Playback is offline-first**: `fetch::fetch_track(downloads_dir, id)` serves a
   non-empty local `<safe_stem>.m4a` (then the pre-P5 name) without network, otherwise
   falls back to `fetch::fetch_bytes`. The startup scan deletes zero-byte `.m4a` and
-  leftover `.part` files. `safe_stem` encodes ids because they can come from imported JSON.
+  leftover `*.m4a.part` files (Rift's own scratch names only — another program's `*.part`
+  in that directory is not ours to delete). `safe_stem` encodes ids because they can come
+  from imported JSON.
 
 #### OS media keys and Discord presence
 
 - `media.rs` starts the `rift-media` thread only when integration is available; with
   `media_hwnd: None` on Windows it skips entirely (SMTC panics without an HWND), logging
-  once and losing only media keys/now-playing. OS keys map Toggle/Play/Pause →
-  `toggle_playback`, Next → manual next, Previous → `play_prev`, Stop → `stop`; seek-style
-  events are ignored.
+  once and losing only media keys/now-playing. OS keys map Toggle → `toggle_playback`;
+  the discrete Play/Pause → `player::transport` with an idempotent `TransportIntent`
+  (a `Pause` while paused/stopped and a `Play` while playing/loading are no-ops, so
+  `playerctl pause` or an ear-detect pause never resumes); Next → manual next,
+  Previous → `play_prev`, Stop → `stop`. Seek requests are honoured
+  (`media::seek_request`): `SetPosition` → `SeekTo::Absolute`, `SeekBy` and the
+  amount-less `Seek` (±`OS_SEEK_STEP_SECS = 10`) → `SeekTo::Relative`. MPRIS always
+  reports `CanSeek`, so the desktop's media widget draws a draggable bar — ignoring the
+  request left a control that moved and did nothing. `player::seek` is the one
+  implementation behind both the app's `seek` command and these events, and it
+  republishes the position to the OS session and Discord (both extrapolate from the
+  last position they were given). Volume/shuffle/open-URI/raise/quit are not offered.
 - `discord.rs` owns presence policy on its own thread: pushes coalesced with
   `MIN_INTERVAL = 15 s`, re-asserted by a `HEARTBEAT = 60 s`; a same-track restart clears
   presence, waits `PRESENCE_REFRESH_GAP = 500 ms`, re-posts (so Discord's elapsed timer
@@ -930,11 +1069,22 @@ UI-thread safe.
   Unix the transport sets a 250 ms socket read/write timeout so a silent peer fails as an
   I/O error and the worker retires/reconnects instead of being abandoned. The Windows
   named-pipe `File` has no std timeout (an interruptible read needs unsafe Win32 FFI,
-  which this crate forbids), so the backend bounds that case instead:
-  `MAX_ABANDONED_WORKERS = 3` stalled workers per session, then presence is disabled until
-  restart (logged once) rather than leaking threads/sockets without bound; an activity that
-  was already posted can remain visible until Discord clears it or the app restarts,
-  because clearing it would need one more request. `APP_ID`/
+  which this crate forbids), so the backend bounds that case instead: at most
+  `MAX_ABANDONED_WORKERS = 3` abandoned workers may be **parked at once**. At the cap no
+  replacement is spawned and presence pauses (one warning) rather than leaking
+  threads/sockets without bound; when a parked worker's read finally ends (Discord quit or
+  restarted) its thread exits and gives the slot back (`ParkedSlot`), so presence resumes
+  without restarting Rift. The loop marks the worker's `WorkerFate` *before* dropping its
+  sender — keep that order, it is what makes the mark visible to the exiting thread. An
+  activity that was already posted can remain visible until Discord clears it, because
+  clearing it would need one more request.
+- `rift-discord` decodes a frame body **after** looking at the opcode (`frame::RawFrame`):
+  only a `FRAME` must be JSON; a `PING` payload is echoed back byte for byte, `PONG` and
+  unknown opcodes are skipped undecoded, and a `CLOSE` is a close whatever its body is. On
+  Unix a candidate socket owned by another user is refused before connecting
+  (`trusted_owners`/`owner_is_trusted`): the search order ends in world-writable
+  directories where anyone can plant a `discord-ipc-0`, and connecting would hand them
+  what is playing. `APP_ID`/
   `LOGO_ASSET` constants live there — **a fork needs its own Discord application id and
   assets**.
 
@@ -1034,7 +1184,7 @@ never `rift`. `lib.rs` modules: `app`, `controller`, `cover`, `gfx`, `preview` (
 4. **Screenshot early-return** — `--screenshot <path>` runs `run_screenshot` and exits
    before any window, backend, long-lived thread **or the single-instance guard**. A
    capture therefore works while a normal Rift instance is running.
-5. `single_instance::acquire()`; `None` → prints `Rift is already running.` and exits 0.
+5. `single_instance::acquire()`; `Err(AlreadyRunning)` → prints `Rift is already running.` and exits 0; `Err(Unavailable(reason))` (the lock file/mutex could not be created — unwritable data dir, full disk) → fails with that reason, non-zero, and still does not start.
    A second launch does **not** focus the existing window (no IPC).
 6. `run_windowed`: `EventLoop::new()` → `ControlFlow::WaitUntil(now + 16 ms)` →
    `event_loop.run_app(&mut NativeApp)`.
@@ -1070,11 +1220,28 @@ behaviour is not verified there).
 reveal window on first successful present → execute `app.take_window_commands()`
 (`Drag`, `Minimize`, `ToggleMaximize`, `Close`, `BeginResize(edge)`) → update OS cursor from
 `app.cursor_shape` → `input.end_frame()` → `request_redraw()`. `about_to_wait` re-arms
-`WaitUntil(now + 16 ms)` (steady ~60 fps; repainting every frame is intentional for
-animations, and Windows stops delivering redraws when occluded).
+`WaitUntil(now + 16 ms)` and requests a redraw (repainting every frame is intentional for
+animations, and Windows stops delivering redraws when occluded). The present is what paces
+that loop to the display, so a frame that presented nothing (zero-sized/minimized window,
+or `renderer.frame` returned `Err`) sets `unpresented`: `redraw()` then skips its own
+`request_redraw()` and `about_to_wait` requests one only when `redraw_due` says a full
+`FRAME_INTERVAL` (16 ms) has passed — otherwise the loop would spin a core (and log
+`render failed` every iteration). `about_to_wait` also runs `App::tick()` itself whenever
+no frame has done so for `HIDDEN_TICK_INTERVAL` (250 ms; `hidden_tick_due`): a hidden or
+occluded window gets no `RedrawRequested`, and nothing else drains the backend's event
+channel or runs the reachability probe.
 
-Exit order matters: `window_state::save_on_exit` → `renderer.shutdown()` (GPU before the
-surface/window drops) → `app.controller.shutdown()` (backend threads stop last).
+A `WindowCommand::Drag`/`BeginResize` that winit accepts hands the pointer to the OS, and
+the button release that ends the move/resize is never delivered to the app (Wayland, X11;
+winit documents the same for macOS). `run_window_command` reports that, and `redraw` calls
+`apply_pointer_grab_lost` **after** `input.end_frame()`: held buttons are dropped without a
+release edge and `InputState::focus_lost` is raised for the next frame, so `Ui::begin_frame`
+drops the press latch. Without it the first click after every window move was swallowed.
+
+Exit order matters, and all of it lives in `exiting` (every way out ends there — the OS
+close request, the titlebar Close button, a failed startup): `window_state::track` +
+`save_on_exit` (once) → `renderer.shutdown()` (GPU before the surface/window drops) →
+`app.controller.shutdown()` (backend threads stop last).
 
 **Winit → `InputState` translation**: mouse position, logical tooltip/edge positions, wheel
 (`LineDelta * 40` or `PixelDelta`), modifiers, mapped keys + typed text. Near the border a
@@ -1092,7 +1259,7 @@ bootstraps the controller iff it is live. Two methods are a contract:
 
 - **`App::tick()` runs before every `App::frame()`**: drain `controller.poll()`, apply
   controller events to `State`, expire the toast, and forward queued cover requests
-  (`std::mem::take(&mut state.cover_requests)` → `controller.request_cover(url)`).
+  (`state.covers.borrow_mut().take_requests()` → `controller.request_cover(url)`).
 - **`App::frame(input)`**: global shortcuts only when `!ui.wants_keyboard()` (Space →
   TogglePlay, Ctrl/Cmd+Left/Right → prev/next, Escape clears playlist editors), then
   `ui.begin_frame` → `screens::root(&mut ui, &mut state, &mut actions)` → `paint =
@@ -1108,10 +1275,12 @@ bootstraps the controller iff it is live. Two methods are a contract:
 - **Cover textures**: on `ControllerEvent::Cover(image)` the app allocates
   `state.next_texture_id` (starts at 1024; font atlas owns low ids), uploads via
   `ui.upload_texture`, then trims `MAX_CACHED_COVERS = 256` (256 px RGBA8 ≈ 256 KiB each)
-  by evicting the lowest texture ids and calling `ui.drop_texture`; a later frame simply
-  re-requests the URL. Replies for URLs no longer in `state.covers` are dropped. The map
+  by evicting the least recently *shown* covers (`CoverEntry::last_used`, stamped with
+  `CoverCache::frame_serial` by every `request_cover`; ties go to the lowest texture id) and
+  calling `ui.drop_texture`; a later frame simply re-requests the URL. Eviction by upload
+  age alone discarded the covers that are always on screen first. Replies for URLs no longer in `state.covers` are dropped. The map
   is also bounded at `MAX_CACHED_COVER_ENTRIES = 512` entries (failed/in-flight URLs,
-  FIFO via `State::cover_order`, never a texture-owning entry).
+  FIFO via the cache's insertion order, never a texture-owning entry).
 
 #### State and actions (`state.rs`)
 
@@ -1120,8 +1289,17 @@ bootstraps the controller iff it is live. Two methods are a contract:
 `update_notifications`, `downloads`, `update_banner`, `update_status`, `online`, `preview`),
 navigation (`view: View`, `search`, `artist_page`, `artist_songs`, `album_page`,
 `page_generation`), transient UI state (`renaming`, `new_playlist`, `import_playlist`,
-`toast`, `sidebar_width`, `window_maximized`) and covers (`covers`, `cover_requests`,
-`next_texture_id`). `State::apply_bootstrap(Bootstrap)` seeds the mirrors. Helpers used by
+`toast`, `sidebar_width`, `window_maximized`) and covers (`covers: RefCell<CoverCache>`,
+`next_texture_id`). The cover cache is the one interior-mutable part of the model, on
+purpose: asking for a cover is the only write drawing code makes, so
+`State::request_cover(&self, url)` lets every shared drawing helper (`track_list`,
+`track_row`, `cards::card`, the grids, the player bar's parts) take `&State`, and a view
+draws a list **by reference** (`let tracks = &state.library.liked;`). Do not reintroduce the
+old "move the list out of `State` for the frame and put it back" pattern: any helper called
+in between saw a hollowed-out model (inside a fully downloaded playlist the pin lookup found
+no tracks and the row menu offered "Remove download"). Keep cache borrows short and never
+hold one across a call back into the screens. The only buffers still taken for a frame are
+text-edit drafts (`search.query`, `renaming`), which are not model data. `State::apply_bootstrap(Bootstrap)` seeds the mirrors. Helpers used by
 screens include `liked_index()` (a cached `Arc<SongIndex>`, rebuilt when
 `set_library()` is called or when the liked list's allocation changes — replace
 the library through `set_library()`; a direct `library` assignment self-heals via
@@ -1182,7 +1360,7 @@ backend`), `new_preview()`, `#[doc(hidden)] with_commands(...)` (test seam),
   resolve through it; a miss becomes an explicit `Error` toast, never a guessed action.
 - **Cover pipeline**: `State::request_cover` marks a miss and queues the URL →
   `App::tick` → `Controller::request_cover` (`CoverTracker` decides fetch/in-flight/failed;
-  failures are remembered for the session and never retried) → `LiveCommands::fetch_cover`
+  failures are remembered and not retried, until the reachability probe reports an offline→online transition, which clears both failure sets so each failed cover gets one more attempt) → `LiveCommands::fetch_cover`
   on the backend runtime → `BackendHandle::fetch_image` (dedicated image client, 16 MiB
   cap; §5.3) →
   `spawn_blocking(decode_cover)` → one `TaskResult` → `ControllerEvent::Cover`/`CoverFailed`.
@@ -1190,8 +1368,9 @@ backend`), `new_preview()`, `#[doc(hidden)] with_commands(...)` (test seam),
   allocation** (decompression-bomb guard) and downscales the longest edge to
   `MAX_COVER_DIMENSION = 256` with Lanczos3 (never upscales).
 - **Online status**: `is_online()` probe at bootstrap and at most every
-  `ONLINE_PROBE_INTERVAL = 10 s` when none is in flight; a changed result emits
-  `Online(bool)`; failure keeps the previous value. Screens grey out un-downloaded tracks
+  `ONLINE_PROBE_INTERVAL = 10 s` when none is in flight (`probe_due`; a probe unanswered for
+  `ONLINE_PROBE_LOST_AFTER = 30 s` is written off so a dropped task cannot stop probing for
+  the session); a changed result emits `Online(bool)`; failure keeps the previous value. Screens grey out un-downloaded tracks
   while offline.
 - `shutdown()`: marks non-live, drops the event bus, then `RiftBackend::shutdown()`.
   **Never call while the app is still drawing**; only `main.rs::exiting` calls it.
@@ -1207,10 +1386,13 @@ or CPU-heavy work.
 **`window_state.rs`** persists the window in the exact legacy file and JSON shape so
 existing installations keep their remembered window: `<data dir>/.window-state.json`, key
 `"main"`, object with `{width, height, x, y, prev_x, prev_y, maximized, visible,
-decorated, fullscreen}`; sizes/positions are logical px converted through the live scale
-factor. Constants: `FILE_NAME = ".window-state.json"`, `DEFAULT_SIZE = (1160, 740)`,
+decorated, fullscreen}` plus the optional `physical_x`/`physical_y`; sizes and `x`/`y` are
+logical px converted through the live scale factor, the physical pair is what
+`restore_target` uses on desktops laid out in physical pixels (Windows/X11 — the logical
+pair lands on the wrong monitor when scale factors differ) while macOS and pair-less files
+keep using `x`/`y`. Constants: `FILE_NAME = ".window-state.json"`, `DEFAULT_SIZE = (1160, 740)`,
 `MIN_SIZE = (940, 620)` (= `Theme::min_window_*`), `MAX_DIMENSION = 16384`. API:
-`load`/`save` (best-effort atomic temp+rename) / `load_default` / `save_default` /
+`load`/`save` (best-effort atomic temp + `fsync` + rename) / `load_default` / `save_default` /
 `restore(&Window, &WindowState)` / `track(&Window, &mut WindowState)` on
 resize/move/scale/maximize events / `save_on_exit`. Restore clamps sizes, validates that a
 remembered position still overlaps a monitor by `MIN_VISIBLE_EXTENT = 48` physical px (else
@@ -1220,9 +1402,11 @@ centres), and rejects zero sizes. A missing/corrupt file → `None`, file left i
 snapshot. Windows: named mutex `Local\dev.jerimiah.rift-single-instance` via raw `kernel32`
 FFI (`Local\` is per-session, so different users can each run one). Linux/macOS/BSD:
 non-blocking exclusive `flock(LOCK_EX | LOCK_NB)` on `<data dir>/.single-instance.lock`
-(released by the kernel on crash). Other platforms: no-op success. `acquire() -> Option<Self>`
-(RAII; `None` = busy, treated conservatively). Acquire **first**, before window/backend/
-threads. `is_already_running()` is a diagnostic probe only.
+(released by the kernel on crash). Other platforms: no-op success.
+`acquire() -> Result<Self, AcquireError>` (RAII; `AlreadyRunning` = another instance holds
+it, `Unavailable(reason)` = the lock itself could not be created). Acquire **first**, before
+window/backend/threads. The argument-less API locks the real data directory, so nothing but
+`main` calls it — there is no probe helper and no test of it.
 
 **Linux desktop launcher** (`assets/linux/Rift.desktop`, `lib.rs`, `main.rs`,
 `tools/install-linux-desktop.sh`) — optional application-menu integration: the committed
@@ -1529,7 +1713,11 @@ framework paints them deferred. Static helpers: `format_duration`, `format_posit
   newlines and hard-breaks over-long words; `ellipsize` binary-searches a char-boundary
   prefix + `…`. All UTF-8-safe and fuzz-tested.
 - Atlas `ATLAS_TEXTURE_ID = 1`, 1024² → max 2048²; a glyph that does not fit is skipped
-  this frame and the atlas grows at the next `begin_frame` (deferred by design). Texture-id
+  this frame and the atlas grows at the next `begin_frame` (deferred by design). Once it is
+  full at the maximum size, `begin_frame` empties it instead (`GlyphAtlas::reset`, slot
+  cache dropped, one whole upload) and the frame re-rasterises what it draws — at most once
+  per `ATLAS_RESET_COOLDOWN_FRAMES = 120`, so a frame that can never fit does not reset
+  every frame. Before this a full atlas left every *new* glyph blank until restart. Texture-id
   space: `< 1024` reserved for framework/atlas, app textures start at
   `FIRST_IMAGE_TEXTURE_ID = 1024` (generated app textures use 1_000_000+).
 - Draw helpers: `text` (single line, left, v-centred, ellipsized), `text_centered`,
@@ -1573,7 +1761,11 @@ framework paints them deferred. Static helpers: `format_duration`, `format_posit
   is installed; `RIFT_VK_VALIDATION=0` opts out, `=1` forces in release; never a hard
   dependency. `RIFT_GFX_STATS=1` logs per-300-frame frame-time/vertex/draw/texture stats.
   Swapchain `OutOfDate`/`SurfaceLost` recreate and drop the frame; `DeviceLost` is fatal by
-  design (no device-recreation path). No persistent pipeline cache; the UI repaints every
+  design (no device-recreation path): `gfx::is_device_lost` recognises it anywhere in a
+  frame error's cause chain and `main.rs` logs it once, exits the event loop and — in
+  `exiting` — leaks the dead renderer instead of dropping it (vulkano's teardown unwraps
+  waits on the device, which panic once it is lost); `run_windowed` then returns an error.
+  Other frame errors are logged at most once per `RENDER_ERROR_LOG_INTERVAL = 5 s`. No persistent pipeline cache; the UI repaints every
   frame rather than idling. Vulkan practices are in `docs/architecture.md` — read it before
   changing `gfx/` beyond the paint contract.
 
@@ -1887,11 +2079,11 @@ one: a bash script, run it on the Linux host (its guard test also runs it from `
 - **Pure logic is preferred.** The player's decisions, layout math, renderer batching and
   UI interaction are testable without a window/GPU because they are separate from the
   event loop. Add the pure test first; use GPU/window tests only when pixels are the subject.
-- Counts drift — run the commands, don't trust prose tables. Sizes after the 2026-11-22
-  hardening + review + polish pass: `rift` 308 tests incl. 60 in `player/tests.rs` / 79 in
-  the player module, `rift-ytmusic` 96 (81 lib + 15 fixtures), `rift-types` 16,
-  `rift-discord` 18 + 1 ignored live, `rift-desktop` 375 lib + 1 bin + 14 `desktop_entry` +
-  17 `ui_flow`, 6 ignored `live_backend` (+10 ignored doc-tests). **844 runnable test
+- Counts drift — run the commands, don't trust prose tables. Sizes after the 2026-11-27
+  full-review pass: `rift` 361 tests incl. 78 in `player/tests.rs` / 101 in the player
+  module, `rift-ytmusic` 130 (111 lib + 19 fixtures), `rift-types` 16, `rift-discord` 22 +
+  1 ignored live, `rift-desktop` 406 lib (+6 ignored) + 8 bin + 14 `desktop_entry` +
+  17 `ui_flow`, 6 ignored `live_backend` (+10 ignored doc-tests). **974 runnable test
   functions** in the default five-package gate.
 
 ### 7.2 Test inventory by crate
@@ -1900,7 +2092,7 @@ one: a bash script, run it on the Linux host (its guard test also runs it from `
 |---|---|---|
 | `rift-types` unit tests | pure | `same_song`/`SongIndex`/`fill_missing_from` matrix, model helpers |
 | `rift-ytmusic` lib + `tests/fixtures.rs` | offline | parser tolerance on sanitized recorded responses; loopback transport (403 rotation, caps, client chain, resolver); fixture cleanliness |
-| `rift` unit + inline loopback tests | offline | player/queue/shuffle/crossfade decisions (79 tests in the player module), library/settings/downloads stores, durable writes/corruption, streaming downloader against loopback servers, backend construction |
+| `rift` unit + inline loopback tests | offline | player/queue/shuffle/crossfade decisions (101 tests in the player module), library/settings/downloads stores, durable writes/corruption, streaming downloader against loopback servers, backend construction |
 | `rift-discord` unit + `--ignored` | unit/offline + live | frame codec/handshake/nonce/CLOSE; live smoke needs Discord running |
 | `rift-desktop` lib | offline | UI framework/fuzz/gallery (pure), text/atlas, gfx GPU tests (skip only when no Vulkan device can be created; a renderer failure with a device present fails), every screen's geometry/interactions, controller dispatch/generations/cover/online (backend feature), app cover cache, window-state, single-instance |
 | `rift-desktop --test desktop_entry` | offline | committed Linux launcher entry: required fields/identity/categories, bare `Exec`, ASCII/LF, icon assets/sizes; installer install→uninstall round-trip plus transactional rollback cases (Linux only) |
@@ -2418,7 +2610,8 @@ apply, and how to verify. Cross-references point at the section that explains th
 ### D. Playback, queue, shuffle or crossfade change
 1. Read `crates/rift/src/player/{state,queue,nav,playback}.rs` and `player/tests.rs`.
 2. Add the case to `player/tests.rs` first; keep the pure mutations pure.
-3. Preserve `generation` invalidation, `pending_next` clearing on every queue/mode edit,
+3. Preserve `generation` invalidation, `pending_next` release (`release_pending_pick`, not a
+   bare clear) on every queue/mode edit,
    `remap_history`, auto-skip budget, and the crossfade arming/commit gates (§5.3, "Playback engine (queue, shuffle, crossfade)").
 4. Verify: `cargo test -p rift player`, then `cargo test -p rift`; live playback via
    `cargo run -p rift-desktop` or `cargo run -p rift --example smoke`.
@@ -2447,8 +2640,10 @@ apply, and how to verify. Cross-references point at the section that explains th
 ### G. Update a parser after YouTube changes a layout
 1. Spot the warning ("N row(s) in the response but none could be parsed — the layout may
    have changed") in `parse.rs`.
-2. Capture fresh JSON with `cargo run -p rift-ytmusic --example search_all -- "…"` (writes
-   `target/search_{artists,albums}.json`), `browse_dump`, `dump_more`, or `search`.
+2. Capture fresh JSON: `capture -- browse <id> <out.json>` (artist `UC…`, album `MPREb_…`,
+   playlist `VL…`), `capture -- playlist <id> <out-dir> [pages]` (first page plus continuation
+   responses), or `search_all -- "…"` for search (writes
+   `target/search_{artists,albums}.json`). Write captures under `artifacts/`.
 3. Adjust the known path in `parse.rs` (never `find_all(...).first()`); prune the capture to
    a fixture with `prune_fixture`; extend `tests/fixtures.rs`.
 4. Verify: `cargo test -p rift-ytmusic`; keep fixtures sanitized.
@@ -2564,7 +2759,11 @@ push → verify release assets.
   self-skip with a message when there is no device; `ui::gallery`'s GPU tests need a device
   and must not run concurrently (`GPU_TEST_LOCK`).
 - Swapchain `OutOfDate`/`SurfaceLost` are recovered by recreation; **`DeviceLost` is a hard
-  error by design** (restart the app). Don't bolt on device-lost recovery as a drive-by.
+  error by design** (restart the app). Don't bolt on device-lost recovery as a drive-by: a
+  rebuild was tried in the 2026-11-27 review and backed out — dropping a renderer whose
+  device is lost panics inside vulkano (`FenceSignalFuture`/`PresentFuture` drops unwrap
+  their waits), and none of it can be exercised without a real loss. What exists instead is
+  a clean exit (`main.rs`: `device_lost`, the dead renderer is `mem::forget`-ed).
 - `RIFT_GFX_STATS=1` logs per-300-frame frame-time/vertex/draw/texture stats. A visual bug
   that is not a crash is usually a paint-contract/lifetime bug: reproduce as a pure
   `PaintList` test or a headless `screenshot()` instead of eyeballing.
@@ -2627,7 +2826,7 @@ push → verify release assets.
 
 ## 13. Project state, history and known open work
 
-### 13.1 Where the project is (current tree: uncommitted 0.6.1 hardening)
+### 13.1 Where the project is (0.6.1, plus the 2026-11-27 review fixes)
 
 - The current tree is green on Linux under the full 17-row bash gate. With a
   Pillow+numpy Python and cargo-deny 0.20.2 on `PATH`, every applicable row passes, the
@@ -2639,6 +2838,40 @@ push → verify release assets.
   obligations. Do not claim `GATE: PASSED` for a configuration missing those tools or for
   the Windows-only checks. See `artifacts/reviews/2026-11-22-hardening-pass.md` for the
   earlier hardening pass.
+- **2026-11-27 full review.** A six-scope read of every crate
+  recorded ~60 findings in the git-ignored `artifacts/reviews/2026-11-27-full-review.md`
+  (the work list, with per-item status and the tests that cover each fix). All but the
+  items below are fixed, each with a regression test unless the list says otherwise. The
+  larger ones: playlists and artist catalogs were cut at their first 100 rows (the shelf's
+  own continuation token was never read); a reserved crossfade pick that did not play
+  stayed "played" for the rest of the shuffle cycle; transfers had no bounded retry/resume
+  and no global concurrency limit; playback fetches could not be cancelled; queue/library
+  snapshots could be emitted out of order; the session snapshot was not flushed on quit;
+  `library.json`/`settings.json` dropped fields a newer version had written; the Discord
+  stall budget never refilled; OS seek requests were ignored; "Play next" on a queued
+  track did nothing. The whole gate (fmt, four clippy configurations, docs, 974 tests,
+  the UI-only test configuration, the three guard scripts) passes on Linux, and the
+  UI-only desktop build, `rift-discord` and `rift-types` also type-check and lint for
+  `x86_64-pc-windows-msvc` (the backend cannot be cross-checked: its TLS dependency needs
+  a Windows C toolchain).
+  **Behaviour changes** to know about: "Play next" moves an already-queued track; a metadata
+  request is repeated once on a fast transport failure, 429 or 5xx; at most three
+  downloads run at once; a batch that starts failing while offline gives up at once; the
+  update link is always the project's own releases page; a Discord socket owned by
+  another user is refused.
+  **Still open, by design:** fallback fonts (bundle vs system), a negative cache for the
+  client-version scrape (a test pins "the next call tries again"), whether an undecodable
+  track should skip instead of stopping the queue, and release gating on CI / attesting
+  build-job outputs — these need an owner decision. Not changed and why is recorded per
+  item: an output device lost mid-track (`Player::clear` blocks on a dead stream; not
+  reproducible on the PulseAudio host and not verifiable without hardware), the swapchain
+  format-change corner, GPU choice (discrete-first), row-level unknown JSON fields.
+  **Not verified live:** the windowed glyph-upload fix (`writes_into_live_textures`) is
+  defensive and was not reproduced — treat it as unverified until someone types new glyphs
+  in a real window and sees no `render failed`; the device-loss exit, the window-drag
+  pointer latch and mixed-DPI window restore were reasoned and unit-tested, not exercised
+  on hardware; the transient-retry, single-flight and offline short-circuit paths are
+  verified against loopback servers only; OS seek was not driven from a real MPRIS client.
 - The 2026-10-19 native rewrite replaced the webview shell with a four-crate workspace; the
   fifth crate (`rift-discord`) arrived with the 2026-10-26 change.
   The 2026-10-26 change shipped native streaming (removed yt-dlp), moved Discord Rich
@@ -2693,6 +2926,20 @@ neutralization, length cap + `.names.json` index; pre-P5 files stay readable thr
 folds to it, as before the fix), and a corrupt/lost `downloads/.names.json` leaves
 capped-name audio on disk but unrecognized (never deleted).
 
+**Recorded follow-ups (resolver, 2026-11-27):** the section-list `nextContinuationData`
+fallback in `playlist_page` answered with no rows on every playlist tried; it costs one
+empty request per import of a one-page user playlist, and removing it means changing
+`playlist_page_parses_name_tracks_and_continuation`. `wait.rs` hand-rolls an async gate and
+a thread-backed timer because tokio is not a normal dependency of `rift-ytmusic` (with
+`tokio = { workspace = true, features = ["sync", "time"] }` under `[dependencies]` they
+become `tokio::sync::Mutex` and `tokio::time::sleep`; the lockfile would not change).
+`tests/fixtures/album.json` carries its header at `/header` (a `prune_fixture` artifact);
+live album pages keep it under `tabs/0/…/contents/0`. `rift_types`' `credit_names` offers
+the pieces of a comma/ampersand name as candidates ("Earth, Wind & Fire" → "fire"); left as
+is, with the trade-off documented on the function. The transient-retry and single-flight
+paths are verified against loopback servers only — a 5xx or a reset cannot be provoked on
+demand.
+
 **Recorded follow-ups (app/UI/perf, from the review):** *fixed 2026-11-22:* strict serde
 quarantining a partially-corrupt `library.json` (tolerant per-row load + `#[serde(default)]`
 models), pause-mid-crossfade tail (the fade clock freezes while paused), duration adoption
@@ -2743,10 +2990,10 @@ retired rings; Home no longer adds its bottom padding twice; and `rift-desktop`'
   OIDC issuance, attestation upload and `gh attestation verify` need a real `v*` tag push;
   so does the draft → checksums → publish transition.
 - **`cargo-deny`** is not installed on this host, so the supply-chain gate remains
-  CI-only. The *uncommitted set* does change dependencies (Linux-only `cpal`/`pulseaudio`
-  and `arboard`'s `wayland-data-control`, which pulls `wl-clipboard-rs`/`nom 7+8`); licenses
-  sampled as MIT/Apache and the duplicate baseline was regenerated, but advisories/bans
-  have not been checked locally.
+  CI-only. The review's dependency edits (Linux-only `cpal`/`pulseaudio` and `arboard`'s
+  `wayland-data-control`, which pulls `wl-clipboard-rs`/`nom 7+8`) landed in `106f309`;
+  licenses were sampled as MIT/Apache and the duplicate baseline records both `nom`
+  versions, but advisories/bans have not been checked locally.
 
 ### 13.4 Known documentation drift (verify numbers against source)
 

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use rift_types::{ArtistRef, PlaybackState, Progress, RepeatMode, Track};
 use tracing::{debug, error, info, warn};
 
-use super::nav::{pick_next, play_next};
+use super::nav::play_next;
 use super::state::{emit_queue, emit_queue_quiet, emit_state, PlayerCore, PlayerShared};
 use crate::audio::{AudioCmd, CROSSFADE_CANCELLED};
 use crate::backend::BackendInner;
@@ -19,6 +19,35 @@ use crate::util::LockExt;
 /// Decoding is from memory, so this is milliseconds in practice; the bound only
 /// exists so a wedged audio thread cannot hang the playback task forever.
 const DECODE_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Wait for the audio thread to acknowledge a `Play` (the decoder's length, or
+/// its error), giving up after `timeout`.
+///
+/// A timeout does not mean the thread is dead — only slow. The `Play` it has
+/// not answered is still queued (or decoding) and would start *after* the
+/// caller has reported the failure and set `Stopped`: audible audio under a
+/// stopped UI, with every position tick dropped by the state gate. So on a
+/// timeout the play is retired by identity: `StopIfPlaying(play_id)` is queued
+/// behind it, stopping exactly that audio if and when it starts and leaving a
+/// newer play (a different id) alone.
+async fn await_decode_ack(
+    ack: tokio::sync::oneshot::Receiver<Result<f64, String>>,
+    timeout: std::time::Duration,
+    audio: &std::sync::mpsc::Sender<AudioCmd>,
+    play_id: u64,
+) -> Result<f64, String> {
+    match tokio::time::timeout(timeout, ack).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err("audio thread dropped the decode request".to_owned()),
+        Err(_) => {
+            let _ = audio.send(AudioCmd::StopIfPlaying(play_id));
+            Err(format!(
+                "audio thread did not decode within {}s",
+                timeout.as_secs()
+            ))
+        }
+    }
+}
 
 /// Report a hard playback failure for the request identified by `generation`:
 /// stop the player state and surface the reason as an error toast.
@@ -41,6 +70,33 @@ fn fail_playback(
     }
     backend.emit(BackendEvent::Error(message));
     emit_state(backend, PlaybackState::Stopped);
+}
+
+/// Most failed plays in a row that are answered with an automatic skip.
+///
+/// The budget used to be the queue length, which turned one dropped connection
+/// into a storm on a long queue: every remaining track was fetched, failed,
+/// toasted and skipped back-to-back (each with its own `Track`/`Queue` events
+/// and Discord update), and playback ended on an arbitrary row. A handful of
+/// skips still steps over genuinely unavailable tracks; past that the cause is
+/// almost certainly not the tracks.
+pub(crate) const MAX_CONSECUTIVE_FAILURES: u32 = 5;
+
+/// Record one failed automatic play and decide whether to skip to the next
+/// track (`true`) or stop (`false`). Pure for testing.
+///
+/// Stops when the budget — the smaller of [`MAX_CONSECUTIVE_FAILURES`] and the
+/// queue length — is spent, and immediately under repeat-one, where "the next
+/// track" is the one that just failed and a skip would only refetch it.
+pub(crate) fn should_skip_after_failure(core: &mut PlayerCore) -> bool {
+    core.failures = core.failures.saturating_add(1);
+    if core.repeat == RepeatMode::One {
+        return false;
+    }
+    let budget = u32::try_from(core.queue.len().max(1))
+        .unwrap_or(u32::MAX)
+        .min(MAX_CONSECUTIVE_FAILURES);
+    core.failures < budget
 }
 
 /// The length to publish for a track once its stream has decoded.
@@ -181,8 +237,19 @@ pub(super) struct PlayRequest {
 /// This is the under-lock half of [`play_index`] and [`start_playback`], and it
 /// is pure so the claim can be tested in the same critical section the callers
 /// use. `None` means `index` is not in the queue; nothing was changed.
-fn claim_play(core: &mut PlayerCore, index: usize) -> Option<PlayRequest> {
+pub(super) fn claim_play(core: &mut PlayerCore, index: usize) -> Option<PlayRequest> {
     let track = core.queue.get(index)?.clone();
+    // A hard start supersedes any crossfade the position watcher prefetched.
+    // Starting the reserved pick itself just turns the reservation into the
+    // play; anything else hands the pick back to the shuffle cycle unplayed —
+    // before `current` moves, because the release recognises its reservation
+    // by the track that is playing now.
+    if core.pending_next == Some(index) {
+        core.pending_next = None;
+        core.pending_next_appended = false;
+    } else {
+        super::nav::release_pending_pick(core);
+    }
     core.current = Some(index);
     // The generation doubles as the play identity handed to the audio thread:
     // the thread echoes it on every position/duration/end event, and the manager
@@ -194,8 +261,6 @@ fn claim_play(core: &mut PlayerCore, index: usize) -> Option<PlayRequest> {
     // crossfade event (or the orphaned-crossfade `StopIfPlaying`) act on the
     // new play.
     core.generation += 2;
-    // A hard start supersedes any crossfade the position watcher prefetched.
-    core.pending_next = None;
     core.state = PlaybackState::Loading;
     core.position = 0.0;
     core.duration = preseed_duration(track.duration, core.duration);
@@ -240,6 +305,10 @@ pub(super) fn prepare_play_index(
     }
     // A deliberate jump is a fresh start: give the queue a full retry budget.
     core.failures = 0;
+    // Before the anchor: the jump target is appended after the cursor's entry,
+    // and a reserved pick still sitting there would be sealed into the played
+    // set behind it without ever having played.
+    super::nav::release_pending_pick(core);
     super::nav::anchor_playing(core, index);
     claim_play(core, index)
 }
@@ -358,7 +427,33 @@ fn start_prepared_playback(backend: &Arc<BackendInner>, request: PlayRequest) {
     let task_backend = Arc::clone(backend);
     runtime.spawn(async move {
         let backend = task_backend;
-        match crate::fetch::fetch_track(&backend.downloads.dir, &track.id).await {
+        // A newer play request (or a stop) supersedes this one by bumping the
+        // generation. Stop fetching then, rather than only discarding the bytes
+        // once they have all arrived: skipping quickly through a queue used to
+        // leave one full, memory-buffered download running per skipped track.
+        //
+        // A crossfade prefetch may already hold this very track: it finished
+        // downloading but could not start (paused, or the position had left the
+        // overlap window). Use those bytes instead of fetching them again.
+        let kept = shared.prefetched.lock_safe().take_for(&track.id);
+        let fetched = match kept {
+            Some(ready) => {
+                debug!("playing {} from the bytes its prefetch kept", track.id);
+                Some(Ok(ready))
+            }
+            None => {
+                crate::util::until_abandoned(
+                    crate::fetch::fetch_track(&backend.downloads.dir, &track.id),
+                    || shared.core.lock_safe().generation != generation,
+                )
+                .await
+            }
+        };
+        let Some(fetched) = fetched else {
+            debug!("abandoned the superseded fetch for {}", track.id);
+            return;
+        };
+        match fetched {
             Ok((data, duration)) => {
                 {
                     let core = shared.core.lock_safe();
@@ -395,14 +490,8 @@ fn start_prepared_playback(backend: &Arc<BackendInner>, request: PlayRequest) {
                 }
                 // The audio thread decodes in-memory bytes, so this is a few
                 // milliseconds; the timeout only guards against a wedged thread.
-                let decoded = match tokio::time::timeout(DECODE_ACK_TIMEOUT, ack_rx).await {
-                    Ok(Ok(result)) => result,
-                    Ok(Err(_)) => Err("audio thread dropped the decode request".to_owned()),
-                    Err(_) => Err(format!(
-                        "audio thread did not decode within {}s",
-                        DECODE_ACK_TIMEOUT.as_secs()
-                    )),
-                };
+                let decoded =
+                    await_decode_ack(ack_rx, DECODE_ACK_TIMEOUT, &shared.audio, generation).await;
 
                 let stream_dur = match decoded {
                     Ok(d) => d,
@@ -478,11 +567,9 @@ fn start_prepared_playback(backend: &Arc<BackendInner>, request: PlayRequest) {
                     if core.generation != generation {
                         return;
                     }
-                    core.failures += 1;
-                    // Skip a bad track instead of stalling the queue, but stop
-                    // once we've failed a whole queue's worth in a row so an
-                    // all-broken queue can't spin forever.
-                    if core.failures < core.queue.len().max(1) as u32 {
+                    // Skip a bad track instead of stalling the queue, within
+                    // the consecutive-failure budget.
+                    if should_skip_after_failure(&mut core) {
                         true
                     } else {
                         core.state = PlaybackState::Stopped;
@@ -709,6 +796,7 @@ pub(super) fn crossfade_play_id(anchor_generation: u64) -> u64 {
 /// touches is testable on its own; the fetched duration is applied by the caller.
 pub(crate) fn commit_crossfade(core: &mut PlayerCore, index: usize) {
     core.pending_next = None;
+    core.pending_next_appended = false;
     // Anchor the shuffle cycle on the pick before it becomes current. Normally
     // it is already the cursor's entry — the prefetch drew it through
     // `pick_next` — and this only moves the cursor onto it; it is kept as this
@@ -818,7 +906,7 @@ pub(super) fn finish_crossfade(
         // The target started but was removed from the queue in the meantime:
         // stop that audio (the caller retires only this play id) and report an
         // honest stopped transport instead of a frozen `Playing` bar.
-        core.pending_next = None;
+        super::nav::release_pending_pick(core);
         core.state = PlaybackState::Stopped;
         core.position = 0.0;
         return CrossfadeAckOutcome::Orphaned {
@@ -857,8 +945,9 @@ pub(super) fn finish_crossfade(
             // bumped it). Nothing is broken and the user did not ask for this
             // specific transition, so drop the pin silently instead of showing
             // a decode error. The natural end advances normally from the track
-            // that is still current.
-            core.pending_next = None;
+            // that is still current — and may draw this pick again: it was
+            // reserved, not played, so it goes back to the shuffle cycle.
+            super::nav::release_pending_pick(core);
             CrossfadeAckOutcome::Superseded
         }
         Err(_) => {
@@ -868,6 +957,11 @@ pub(super) fn finish_crossfade(
             // unplayable. `crossfade_armed_for` is left alone on purpose:
             // re-arming would refetch and re-decode the same broken target on
             // every position tick until the old track ends.
+            //
+            // Deliberately a plain clear, not `release_pending_pick`: the pick
+            // stays in the shuffle history as if it had played, so the cycle
+            // does not draw the same broken track again a moment later (and
+            // toast the same error once per transition until the cycle ends).
             core.pending_next = None;
             CrossfadeAckOutcome::Failed
         }
@@ -909,13 +1003,13 @@ pub(crate) fn begin_crossfade(backend: &Arc<BackendInner>) {
             core.crossfade_armed_for = None;
             return;
         }
-        // Draw the next track now and remember it. pick_next advances the
+        // Draw the next track now and remember it. The draw advances the
         // shuffle bookkeeping; pending_next pins the pick so the actual advance
-        // (here or on a natural end) reuses it instead of drawing again.
-        let Some(next) = pick_next(&mut core, false) else {
+        // (here or on a natural end) reuses it instead of drawing again, and a
+        // pin dropped unplayed is handed back (`release_pending_pick`).
+        let Some(next) = super::nav::reserve_next(&mut core) else {
             return;
         };
-        core.pending_next = Some(next);
         (next, core.generation, core.crossfade)
     };
 
@@ -928,7 +1022,24 @@ pub(crate) fn begin_crossfade(backend: &Arc<BackendInner>) {
         let Some(track) = shared.core.lock_safe().queue.get(index).cloned() else {
             return;
         };
-        match crate::fetch::fetch_track(&backend.downloads.dir, &track.id).await {
+        // Same early stop as a normal play: once this prefetch is stale (the
+        // anchor track was replaced, or the pick it was made for is gone) its
+        // bytes can never be used.
+        let fetched = crate::util::until_abandoned(
+            crate::fetch::fetch_track(&backend.downloads.dir, &track.id),
+            || {
+                matches!(
+                    crossfade_hold(&shared.core.lock_safe(), anchor_gen, index),
+                    CrossfadeHold::Stale
+                )
+            },
+        )
+        .await;
+        let Some(fetched) = fetched else {
+            debug!("abandoned the stale crossfade prefetch for {}", track.id);
+            return;
+        };
+        match fetched {
             Ok((data, duration)) => {
                 let fade = std::time::Duration::from_secs_f64(fade.max(0.0));
                 let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
@@ -947,8 +1058,15 @@ pub(crate) fn begin_crossfade(backend: &Arc<BackendInner>) {
                             debug!("discarding stale crossfade for {}", track.id);
                             return;
                         }
+                        // In both deferrals the pick stays pinned, so this is
+                        // still the track that plays next — by a hard cut at
+                        // the natural end. Keep its bytes for that start.
                         CrossfadeHold::Paused => {
                             debug!("crossfade target ready but playback is paused; deferring");
+                            shared
+                                .prefetched
+                                .lock_safe()
+                                .keep(&track.id, data, duration);
                             return;
                         }
                         CrossfadeHold::LeftWindow => {
@@ -956,6 +1074,10 @@ pub(crate) fn begin_crossfade(backend: &Arc<BackendInner>) {
                                 "crossfade target ready but position left the overlap window; \
                                  deferring"
                             );
+                            shared
+                                .prefetched
+                                .lock_safe()
+                                .keep(&track.id, data, duration);
                             return;
                         }
                     }
@@ -1128,9 +1250,10 @@ pub(crate) fn begin_crossfade(backend: &Arc<BackendInner>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        adopt_fetched_duration, adoptable_duration, claim_play, crossfade_play_id,
-        finish_crossfade, published_duration, CrossfadeAckOutcome,
+        adopt_fetched_duration, adoptable_duration, await_decode_ack, claim_play,
+        crossfade_play_id, finish_crossfade, published_duration, CrossfadeAckOutcome,
     };
+    use crate::audio::AudioCmd;
     use crate::player::nav::pick_next;
     use crate::player::state::PlayerCore;
     use rift_types::{PlaybackState, Track};
@@ -1368,6 +1491,42 @@ mod tests {
         assert_eq!(core.state, PlaybackState::Playing);
         assert_eq!(core.generation, anchor, "no commit, no generation bump");
         assert_eq!(core.pending_next, None, "the cancelled pick is dropped");
+    }
+
+    /// A decode acknowledgement that does not arrive in time retires the play
+    /// it was for — by identity, so the audio cannot start later under a UI that
+    /// already says Stopped — while an answered or dropped request sends
+    /// nothing to the audio thread.
+    #[tokio::test]
+    async fn an_unanswered_decode_ack_retires_that_play() {
+        let short = std::time::Duration::from_millis(20);
+
+        // Unanswered: the sender is kept alive, so this is a timeout.
+        let (audio_tx, audio_rx) = std::sync::mpsc::channel();
+        let (_pending, ack_rx) = tokio::sync::oneshot::channel::<Result<f64, String>>();
+        let result = await_decode_ack(ack_rx, short, &audio_tx, 42).await;
+        assert!(result.is_err());
+        assert!(
+            matches!(audio_rx.try_recv(), Ok(AudioCmd::StopIfPlaying(42))),
+            "the slow play is retired by its own id"
+        );
+
+        // Answered: the decoder's result passes through and nothing is sent.
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        ack_tx.send(Ok(12.5)).expect("receiver alive");
+        assert_eq!(
+            await_decode_ack(ack_rx, short, &audio_tx, 43).await,
+            Ok(12.5)
+        );
+        assert!(audio_rx.try_recv().is_err());
+
+        // Dropped (the thread is gone): an error, and nothing left to stop.
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel::<Result<f64, String>>();
+        drop(ack_tx);
+        assert!(await_decode_ack(ack_rx, short, &audio_tx, 44)
+            .await
+            .is_err());
+        assert!(audio_rx.try_recv().is_err());
     }
 
     /// A queue edit may move the started target while its decode is in flight.

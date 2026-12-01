@@ -15,6 +15,8 @@
 //! activity before re-posting it, which makes Discord start a fresh activity
 //! (and therefore a fresh timer).
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rift_discord::{Activity, Assets, Button, Client, Timestamps};
@@ -77,53 +79,106 @@ const PRESENCE_REFRESH_GAP: Duration = Duration::from_millis(500);
 /// Comfortably under [`POLL`] so a slow exchange cannot eat a whole tick.
 const IPC_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// How many stalled IPC workers one session may abandon before it stops
-/// replacing them.
+/// How many abandoned IPC workers may be parked at the same time before the
+/// loop stops replacing them.
 ///
 /// Abandoning a worker is the only way out of a blocking read that cannot be
 /// interrupted, and each abandonment leaks that worker's thread and socket until
 /// its read eventually fails — which a genuinely hung peer never allows. On
 /// Windows that is the only defence: the transport is a `std::fs::File` named
 /// pipe with no std read timeout, and making the read interruptible would need
-/// unsafe Win32 calls, which this crate forbids. Three abandoned workers — the
+/// unsafe Win32 calls, which this crate forbids. Three parked workers — the
 /// initial worker and two replacements — absorb a Discord restart or a transient
 /// wedge without letting a hung or forged `discord-ipc-N` peer leak one thread +
-/// socket per attempt for the whole session. On Unix the transport's own
-/// read/write timeout normally retires the worker with an I/O error instead, so
-/// the cap is a backstop there.
+/// socket per attempt. On Unix the transport's own read/write timeout normally
+/// retires the worker with an I/O error instead, so the cap is a backstop there.
+///
+/// The cap is on workers that are *still parked*, not on stalls ever seen: a
+/// parked worker whose read finally ends (Discord quit or restarted, the pipe
+/// closed) exits, and its slot comes back. Counting stalls for the whole
+/// session turned three unrelated hiccups over a week of uptime into "presence
+/// is off until Rift restarts", long after nothing was leaked any more.
 const MAX_ABANDONED_WORKERS: u32 = 3;
 
-/// Session bookkeeping for the bounded worker-abandonment fallback.
+/// Bookkeeping for the bounded worker-abandonment fallback.
 ///
-/// Split out of the event loop as a pure counter so the policy is testable
-/// without real sockets or threads. A slot is spent only when a worker is
-/// abandoned after [`IPC_TIMEOUT`]; a call that returned normally (a reply, or a
-/// clean "socket unusable" `None`) leaves the budget untouched because that
-/// worker exits on its own and holds no socket open.
+/// Split out of the event loop as a small counter so the policy is testable
+/// without real sockets. A slot is taken only when a worker is abandoned after
+/// [`IPC_TIMEOUT`]; a call that returned normally (a reply, or a clean "socket
+/// unusable" `None`) leaves the budget untouched because that worker exits on
+/// its own and holds no socket open. The slot is given back by the abandoned
+/// worker's own thread when it ends ([`ParkedSlot`]).
 #[derive(Debug, Default)]
 struct Abandonments {
-    /// Workers abandoned so far this session.
-    abandoned: u32,
+    /// Abandoned workers whose thread has not ended yet. Shared with those
+    /// threads, which decrement it on their way out.
+    parked: Arc<AtomicU32>,
 }
 
 impl Abandonments {
-    /// Whether the loop may still spawn a worker for the next request.
+    /// How many abandoned workers are still parked.
+    fn parked(&self) -> u32 {
+        self.parked.load(Ordering::SeqCst)
+    }
+
+    /// Whether the loop may spawn a worker for the next request.
     fn may_spawn(&self) -> bool {
-        self.abandoned < MAX_ABANDONED_WORKERS
+        self.parked() < MAX_ABANDONED_WORKERS
     }
 
     /// Fold one dispatch outcome into the budget; returns whether a replacement
     /// worker may be spawned afterwards.
     ///
-    /// `abandoned` must be true only for a worker that missed [`IPC_TIMEOUT`].
-    /// Counting a normal answer would make ordinary Discord hiccups (it is not
-    /// running, the pipe broke) burn the session's allowance and disable
-    /// presence for a reason that leaks nothing.
-    fn record(&mut self, abandoned: bool) -> bool {
-        if abandoned && self.may_spawn() {
-            self.abandoned += 1;
+    /// `abandoned` must be true only for a worker that missed [`IPC_TIMEOUT`],
+    /// and `fate` is that worker's: it is marked so the worker's thread knows to
+    /// hand the slot back when it ends. Counting a normal answer would make
+    /// ordinary Discord hiccups (it is not running, the pipe broke) spend the
+    /// allowance and pause presence for a reason that leaks nothing.
+    fn record(&mut self, abandoned: bool, fate: &WorkerFate) -> bool {
+        // Marked at most once, so a worker can never give back more than the
+        // one slot it took.
+        if abandoned && !fate.abandoned.swap(true, Ordering::SeqCst) {
+            self.parked.fetch_add(1, Ordering::SeqCst);
         }
         self.may_spawn()
+    }
+
+    /// The exit guard for a new worker's thread.
+    fn slot_for(&self, fate: &Arc<WorkerFate>) -> ParkedSlot {
+        ParkedSlot {
+            fate: Arc::clone(fate),
+            parked: Arc::clone(&self.parked),
+        }
+    }
+}
+
+/// What the loop decided about one worker, shared with that worker's thread.
+#[derive(Debug, Default)]
+struct WorkerFate {
+    /// Set when the loop abandons the worker after a missed deadline.
+    abandoned: AtomicBool,
+}
+
+/// Held by a worker thread for its whole life. When the thread ends — its
+/// blocking read finally returned and it found its request channel closed — an
+/// abandoned worker's slot goes back to [`Abandonments`].
+///
+/// The loop marks the fate *before* it drops the worker's sender, and the
+/// thread only ends once that sender is gone, so the mark is always visible
+/// here.
+struct ParkedSlot {
+    fate: Arc<WorkerFate>,
+    parked: Arc<AtomicU32>,
+}
+
+impl Drop for ParkedSlot {
+    fn drop(&mut self) {
+        if self.fate.abandoned.load(Ordering::SeqCst) {
+            // Never below zero, whatever happens.
+            let _ = self
+                .parked
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        }
     }
 }
 
@@ -377,9 +432,10 @@ async fn event_loop(mut rx: UnboundedReceiver<DiscordCmd>, mut enabled: bool) {
     // an `Option` so a stalled worker can be abandoned and — while the session's
     // budget allows — replaced.
     let mut ipc = None;
-    // Session budget for abandoned workers. A peer that stalls every replacement
-    // must not leak one thread + socket per attempt; once the budget is spent the
-    // loop stops attempting IPC entirely (see [`MAX_ABANDONED_WORKERS`]).
+    // Budget for abandoned workers. A peer that stalls every replacement must not
+    // leak one thread + socket per attempt; while the budget is spent the loop
+    // attempts no IPC at all, and it resumes once a parked worker ends (see
+    // [`MAX_ABANDONED_WORKERS`]).
     let mut stalls = Abandonments::default();
     // Whether the IPC socket is currently connected. Discord may be closed when
     // Rift starts (or restarted later), so we connect lazily and reconnect on
@@ -447,9 +503,10 @@ async fn event_loop(mut rx: UnboundedReceiver<DiscordCmd>, mut enabled: bool) {
 /// attempted, so the caller only paces the interval on a real push (a skipped
 /// Loading frame must not consume the send slot).
 ///
-/// Once the session's abandonment budget is spent this returns `false` without
-/// touching the socket: spawning another worker would only park it on the same
-/// hung peer (see [`MAX_ABANDONED_WORKERS`]).
+/// While the abandonment budget is spent this returns `false` without touching
+/// the socket: spawning another worker would only park it on the same hung peer
+/// (see [`MAX_ABANDONED_WORKERS`]). It works again as soon as one of the parked
+/// workers ends.
 async fn apply(
     ipc: &mut Option<IpcWorker>,
     connected: &mut bool,
@@ -457,9 +514,9 @@ async fn apply(
     enabled: bool,
     now: Option<&mut Now>,
 ) -> bool {
-    // The fallback has given up for this session. Keep draining commands in the
-    // event loop (so the unbounded channel cannot grow) but stop spawning
-    // workers, each of which a hung socket would park forever.
+    // Every allowed worker is parked on a hung socket. Keep draining commands
+    // in the event loop (so the unbounded channel cannot grow) but spawn nothing
+    // until one of them ends and gives its slot back.
     if !stalls.may_spawn() {
         return false;
     }
@@ -475,7 +532,7 @@ async fn apply(
     let show = enabled && matches!(state, Some(PlaybackState::Playing | PlaybackState::Paused));
     if !show {
         if *connected {
-            if let Err(failure) = dispatch(ipc, IpcRequest::Clear).await {
+            if let Err(failure) = dispatch(ipc, stalls, IpcRequest::Clear).await {
                 on_ipc_failure(ipc, connected, stalls, failure);
             }
             return true;
@@ -492,7 +549,7 @@ async fn apply(
     // push has been accepted, so a failed attempt retries the whole refresh.
     if n.forced_refresh {
         debug!("same track restarted; clearing the Discord presence before re-posting");
-        if let Err(failure) = dispatch(ipc, IpcRequest::Clear).await {
+        if let Err(failure) = dispatch(ipc, stalls, IpcRequest::Clear).await {
             on_ipc_failure(ipc, connected, stalls, failure);
             return true;
         }
@@ -501,7 +558,7 @@ async fn apply(
         tokio::time::sleep(PRESENCE_REFRESH_GAP).await;
     }
 
-    match dispatch(ipc, IpcRequest::Push(Box::new(build_activity(n)))).await {
+    match dispatch(ipc, stalls, IpcRequest::Push(Box::new(build_activity(n)))).await {
         Ok(Some(reply)) => {
             if reply.get("evt").and_then(|e| e.as_str()) == Some("ERROR") {
                 warn!("discord rejected activity: {reply}");
@@ -519,9 +576,9 @@ async fn apply(
         // The worker ran the request but the socket was unusable (Discord not
         // running, or the pipe broke). Reconnect on the next paced attempt.
         Ok(None) => *connected = false,
-        // A timed-out call abandons its worker; `on_ipc_failure` spends one slot
-        // of the session budget and `dispatch` spawns the replacement lazily on
-        // the next paced attempt.
+        // A timed-out call abandons its worker; `on_ipc_failure` takes one slot
+        // of the budget (returned when that worker ends) and `dispatch` spawns
+        // the replacement lazily on the next paced attempt.
         Err(failure) => on_ipc_failure(ipc, connected, stalls, failure),
     }
     true
@@ -530,22 +587,30 @@ async fn apply(
 /// Fold a failed dispatch into the event loop's state and the abandonment budget.
 ///
 /// The worker is always dropped here: a stalled one is parked on a blocking read
-/// and cannot be reused, and a gone one has nothing to reuse. Only a stall spends
-/// a replacement (see [`Abandonments::record`]); the "unavailable until restart"
-/// line is logged exactly once, when the cap is reached, after which [`apply`]
-/// stops dispatching entirely.
+/// and cannot be reused, and a gone one has nothing to reuse. Only a stall takes
+/// a slot (see [`Abandonments::record`]), and it is marked on the worker's fate
+/// *before* the worker — and with it the thread's request channel — is dropped,
+/// which is what lets the thread give the slot back when it ends. The "paused"
+/// line is logged when the cap is reached; [`apply`] then stops dispatching
+/// until a parked worker ends.
 fn on_ipc_failure(
     ipc: &mut Option<IpcWorker>,
     connected: &mut bool,
     stalls: &mut Abandonments,
     failure: IpcFailure,
 ) {
-    *ipc = None;
+    let worker = ipc.take();
     *connected = false;
     let stalled = failure.is_stalled();
-    if !stalls.record(stalled) {
+    let may_spawn = match &worker {
+        Some(worker) => stalls.record(stalled, &worker.fate),
+        None => stalls.may_spawn(),
+    };
+    drop(worker);
+    if !may_spawn {
         warn!(
-            "discord ipc stalled {} times; Discord presence is unavailable until restart",
+            "{} discord ipc workers are stalled; Discord presence is paused until one of \
+             them ends (restarting Discord ends them)",
             MAX_ABANDONED_WORKERS
         );
     } else if stalled {
@@ -566,9 +631,10 @@ fn on_ipc_failure(
 /// there is a request to run (and the loop paces those).
 async fn dispatch(
     ipc: &mut Option<IpcWorker>,
+    stalls: &Abandonments,
     req: IpcRequest,
 ) -> Result<Option<serde_json::Value>, IpcFailure> {
-    let worker = ipc.get_or_insert_with(IpcWorker::spawn);
+    let worker = ipc.get_or_insert_with(|| IpcWorker::spawn(stalls));
     worker.call(req).await
 }
 
@@ -632,13 +698,17 @@ enum IpcRequest {
 /// and keeps serving requests instead of being abandoned; abandonment is the
 /// Windows-pipe and slow-drip backstop. Because a peer that stalls every
 /// replacement would otherwise leak one parked thread + socket per attempt,
-/// abandonment is capped per session by [`MAX_ABANDONED_WORKERS`]: after that the
-/// loop stops spawning replacements and Discord presence stays off until restart.
+/// abandonment is capped by [`MAX_ABANDONED_WORKERS`] parked workers at a time:
+/// at the cap the loop stops spawning replacements, and it resumes when one of
+/// the parked threads ends and returns its slot.
 struct IpcWorker {
     tx: UnboundedSender<(
         IpcRequest,
         tokio::sync::oneshot::Sender<Option<serde_json::Value>>,
     )>,
+    /// Marked by the loop if it abandons this worker; read by the worker's
+    /// thread when it ends.
+    fate: Arc<WorkerFate>,
 }
 
 impl IpcWorker {
@@ -648,15 +718,23 @@ impl IpcWorker {
     /// channel is then already disconnected, so the next push takes the ordinary
     /// "IPC unavailable" path (warn + retry later) — the same degradation as
     /// Discord not running.
-    fn spawn() -> Self {
+    fn spawn(stalls: &Abandonments) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
+        let fate = Arc::new(WorkerFate::default());
+        // Moved into the thread and dropped when it ends, however it ends. If
+        // the thread never starts the closure is dropped right here, with the
+        // fate unmarked, so nothing is given back that was never taken.
+        let slot = stalls.slot_for(&fate);
         if let Err(e) = std::thread::Builder::new()
             .name("rift-discord-ipc".into())
-            .spawn(move || serve(rx))
+            .spawn(move || {
+                let _slot = slot;
+                serve(rx);
+            })
         {
             warn!("could not spawn the discord ipc thread; presence unavailable: {e}");
         }
-        Self { tx }
+        Self { tx, fate }
     }
 
     /// Run one request, bounded by [`IPC_TIMEOUT`].
@@ -735,6 +813,33 @@ fn run_request(
     }
 }
 
+/// Discord's bounds for an activity's `details`/`state` lines, in characters.
+const PRESENCE_LINE_MIN: usize = 2;
+const PRESENCE_LINE_MAX: usize = 128;
+
+/// Fit one presence text line into Discord's accepted length.
+///
+/// `None` for a blank line (the field is then left out, which Discord accepts).
+/// A single character — a track really titled "7" — is padded to the minimum
+/// rather than dropped, and an over-long line is cut on a character boundary
+/// with an ellipsis.
+fn presence_line(text: &str) -> Option<String> {
+    let text = text.trim();
+    let count = text.chars().count();
+    if count == 0 {
+        return None;
+    }
+    if count < PRESENCE_LINE_MIN {
+        return Some(format!("{text:<PRESENCE_LINE_MIN$}"));
+    }
+    if count <= PRESENCE_LINE_MAX {
+        return Some(text.to_owned());
+    }
+    let mut cut: String = text.chars().take(PRESENCE_LINE_MAX - 1).collect();
+    cut.push('\u{2026}');
+    Some(cut)
+}
+
 /// Build the Rich Presence activity for the current snapshot.
 ///
 /// Field choices mirror the old third-party model exactly: the cover is the
@@ -758,10 +863,16 @@ fn build_activity(n: &Now) -> Activity {
         has_assets = true;
     }
 
-    let mut activity = Activity::listening()
-        .details(n.title.as_str())
-        .state(n.artist.as_str())
-        .buttons(vec![Button::new(GITHUB_LABEL, GITHUB_URL)]);
+    // Discord validates both text lines (2..=128 characters) and rejects the
+    // whole activity when either is out of range, leaving the previous song on
+    // the profile. Fit them instead; a line with nothing to say is omitted.
+    let mut activity = Activity::listening().buttons(vec![Button::new(GITHUB_LABEL, GITHUB_URL)]);
+    if let Some(details) = presence_line(&n.title) {
+        activity = activity.details(details);
+    }
+    if let Some(state) = presence_line(&n.artist) {
+        activity = activity.state(state);
+    }
     if has_assets {
         activity = activity.assets(assets);
     }
@@ -785,10 +896,12 @@ fn unix_millis() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        anchor, build_activity, fold, push_due, unix_millis, Abandonments, DiscordCmd, Now,
-        HEARTBEAT, MAX_ABANDONED_WORKERS, MIN_INTERVAL,
+        anchor, build_activity, fold, presence_line, push_due, unix_millis, Abandonments,
+        DiscordCmd, Now, WorkerFate, HEARTBEAT, MAX_ABANDONED_WORKERS, MIN_INTERVAL,
+        PRESENCE_LINE_MAX,
     };
     use rift_types::PlaybackState;
+    use std::sync::Arc;
 
     /// A `Track` command with just the identity fields the presence cares about.
     fn track_command(title: &str, artist: &str, cover: &str) -> DiscordCmd {
@@ -841,16 +954,17 @@ mod tests {
     #[test]
     fn stalled_ipc_workers_are_abandoned_only_up_to_the_cap() {
         let mut stalls = Abandonments::default();
+        let fate = || Arc::new(WorkerFate::default());
 
         // A reply — or a clean "socket unusable" `None` — lets the worker retire
         // on its own, so neither may consume the abandonment budget.
         for _ in 0..16 {
             assert!(
-                stalls.record(false),
+                stalls.record(false, &fate()),
                 "an answered call must never exhaust the budget"
             );
         }
-        assert_eq!(stalls.abandoned, 0, "successes must not spend the budget");
+        assert_eq!(stalls.parked(), 0, "successes must not spend the budget");
         assert!(stalls.may_spawn());
 
         // Each abandoned worker is counted, and replacements stay allowed while
@@ -860,28 +974,71 @@ mod tests {
             (1..=16).contains(&MAX_ABANDONED_WORKERS),
             "the abandonment cap must stay small, not {MAX_ABANDONED_WORKERS}"
         );
+        let mut parked_workers = Vec::new();
         for expected in 1..MAX_ABANDONED_WORKERS {
+            let worker = fate();
             assert!(
-                stalls.record(true),
+                stalls.record(true, &worker),
                 "replacement {expected} is allowed while under the cap"
             );
-            assert_eq!(stalls.abandoned, expected, "each abandonment is counted");
+            assert_eq!(stalls.parked(), expected, "each abandonment is counted");
+            parked_workers.push(stalls.slot_for(&worker));
         }
         // The cap-th abandonment is the last one: that worker had already been
         // spawned, but no replacement may follow it.
+        let last = fate();
         assert!(
-            !stalls.record(true),
+            !stalls.record(true, &last),
             "the cap must stop replacements after {MAX_ABANDONED_WORKERS} abandoned workers"
         );
-        assert_eq!(stalls.abandoned, MAX_ABANDONED_WORKERS);
+        parked_workers.push(stalls.slot_for(&last));
+        assert_eq!(stalls.parked(), MAX_ABANDONED_WORKERS);
+        assert!(!stalls.may_spawn(), "no worker may be spawned at the cap");
         assert!(
-            !stalls.may_spawn(),
-            "no worker may be spawned after the cap"
-        );
-        assert!(
-            !stalls.record(false),
+            !stalls.record(false, &fate()),
             "a spent budget is not refunded by a later answered call"
         );
+        // Marking the same worker twice still takes only its one slot.
+        assert!(!stalls.record(true, &last));
+        assert_eq!(stalls.parked(), MAX_ABANDONED_WORKERS);
+
+        // What does refund it: a parked worker's thread ending. (Discord quit or
+        // restarted, so the read it was stuck on finally failed.)
+        drop(parked_workers.pop());
+        assert_eq!(stalls.parked(), MAX_ABANDONED_WORKERS - 1);
+        assert!(
+            stalls.may_spawn(),
+            "presence resumes once a parked worker has ended"
+        );
+        drop(parked_workers);
+        assert_eq!(stalls.parked(), 0);
+    }
+
+    /// A worker that was never abandoned gives nothing back when its thread
+    /// ends, and the count cannot go below zero.
+    #[test]
+    fn an_ordinary_worker_exit_does_not_touch_the_stall_budget() {
+        let mut stalls = Abandonments::default();
+        let stalled = Arc::new(WorkerFate::default());
+        assert!(stalls.record(true, &stalled));
+        assert_eq!(stalls.parked(), 1);
+
+        // A healthy worker's thread ends (app shutdown, or it was replaced
+        // after a clean failure): the stalled worker's slot is still taken.
+        let healthy = Arc::new(WorkerFate::default());
+        drop(stalls.slot_for(&healthy));
+        assert_eq!(stalls.parked(), 1);
+
+        // The exit runs on the worker's own thread in production.
+        let slot = stalls.slot_for(&stalled);
+        std::thread::spawn(move || drop(slot))
+            .join()
+            .expect("the worker thread");
+        assert_eq!(stalls.parked(), 0);
+
+        // A second guard for the same fate cannot take the count negative.
+        drop(stalls.slot_for(&stalled));
+        assert_eq!(stalls.parked(), 0);
     }
 
     /// The elapsed/remaining bar: it is shown only while playing a known length
@@ -1020,6 +1177,36 @@ mod tests {
             !now.as_ref().expect("a track").forced_refresh,
             "a changed identity is a new activity, not a restart"
         );
+    }
+
+    /// Discord rejects an activity whose text lines are outside 2..=128
+    /// characters, so every line is fitted and a blank one is left out.
+    #[test]
+    fn presence_lines_are_fitted_to_discords_limits() {
+        assert_eq!(presence_line(""), None);
+        assert_eq!(presence_line("   "), None);
+        assert_eq!(presence_line("7").as_deref(), Some("7 "));
+        assert_eq!(presence_line("OK").as_deref(), Some("OK"));
+        let exact = "é".repeat(PRESENCE_LINE_MAX);
+        assert_eq!(presence_line(&exact).as_deref(), Some(exact.as_str()));
+        let long = "é".repeat(PRESENCE_LINE_MAX + 40);
+        let cut = presence_line(&long).expect("a long line is kept, shortened");
+        assert_eq!(cut.chars().count(), PRESENCE_LINE_MAX);
+        assert!(cut.ends_with('\u{2026}'));
+
+        // A row with no artist omits `state` instead of sending "".
+        let now = Now {
+            title: "7".into(),
+            artist: String::new(),
+            cover: String::new(),
+            duration: 0.0,
+            state: PlaybackState::Playing,
+            anchor: None,
+            forced_refresh: false,
+        };
+        let value = serde_json::to_value(build_activity(&now)).expect("activity serializes");
+        assert_eq!(value["details"], "7 ");
+        assert!(value.get("state").is_none(), "{value}");
     }
 
     /// The activity maps the snapshot fields exactly as before: title to

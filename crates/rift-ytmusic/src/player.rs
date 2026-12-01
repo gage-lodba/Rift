@@ -29,6 +29,7 @@ use tracing::debug;
 
 use crate::error::{Error, Result};
 use crate::identity;
+use crate::transport::{self, single_line_excerpt, FIREFOX_USER_AGENT, MAX_API_MESSAGE_CHARS};
 
 /// `Origin` header the player endpoint is asked with.
 const ORIGIN: &str = "https://www.youtube.com";
@@ -40,14 +41,6 @@ const ORIGIN: &str = "https://www.youtube.com";
 /// compile-time gated, like `context::home`: a user's environment cannot redirect
 /// stream resolution, and a release build contains no override at all.
 const PLAYER_BASE: &str = "https://www.youtube.com";
-/// The desktop Firefox user agent the visitor pool is scraped with.
-///
-/// [`identity::visitor_data`] takes the user agent as a parameter, and the
-/// metadata client's constant of the same value is private to `client.rs`; this
-/// mirrors it so the resolver scrapes the anonymous session exactly the way the
-/// existing, verified metadata flow does.
-const IDENTITY_USER_AGENT: &str =
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0";
 /// The `VISIONOS` Safari user agent: part of that client's wire identity.
 const VISIONOS_USER_AGENT: &str =
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 \
@@ -62,17 +55,6 @@ const VISIONOS_USER_AGENT: &str =
 /// [`serde_json::Value`], so the body is read whole by design — bounding it, not
 /// streaming it, is the mitigation.
 const MAX_PLAYER_BODY_BYTES: u64 = 8 * 1024 * 1024;
-
-/// Longest excerpt of a non-JSON error body copied into an error message.
-const MAX_ERROR_EXCERPT_CHARS: usize = 200;
-
-/// Longest server-provided `error.message` copied into [`Error::Api`].
-///
-/// The player endpoint's error text is normally one sentence. A broken or
-/// hostile response must not be able to put an arbitrary string (or embedded
-/// newlines) into a user-facing error, so it is capped like the metadata
-/// client's.
-const MAX_API_MESSAGE_CHARS: usize = 300;
 
 /// Longest server-provided `playabilityStatus.status` copied into a debug log
 /// line.
@@ -164,7 +146,7 @@ const CHAIN: &[ClientConfig] = &[VISIONOS];
 /// what a downloader can verify its byte count against, and `client` names the
 /// innertube client that answered (useful when the preferred one was not the one
 /// that succeeded, and for the live probes).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AudioStream {
     /// Direct `googlevideo` URL (already signed/authorized; expires).
     pub url: String,
@@ -177,6 +159,21 @@ pub struct AudioStream {
     /// Name of the client configuration that served this stream (a
     /// `ClientConfig::name`, e.g. `"VISIONOS"`).
     pub client: &'static str,
+}
+
+/// `Debug` deliberately redacts the URL: it is a signed, working credential for
+/// the stream, and a `{:?}` in a log line or an error context must not leak it
+/// (the rest of the crate already follows "never print the URL").
+impl std::fmt::Debug for AudioStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AudioStream")
+            .field("url", &"<redacted>")
+            .field("itag", &self.itag)
+            .field("mime_type", &self.mime_type)
+            .field("content_length", &self.content_length)
+            .field("client", &self.client)
+            .finish()
+    }
 }
 
 /// Resolve the preferred directly downloadable audio stream for a video id.
@@ -276,7 +273,7 @@ async fn resolve_with_client(
     rotated: &mut bool,
 ) -> Result<AudioStream> {
     loop {
-        let visitor = identity::visitor_data(http, IDENTITY_USER_AGENT).await?;
+        let visitor = identity::visitor_data(http, FIREFOX_USER_AGENT).await?;
 
         let response = match post_player(http, client, video_id, &visitor).await {
             Ok(response) => response,
@@ -308,7 +305,7 @@ async fn resolve_with_client(
         // flagged, not the video; rotate once before believing it. Any other
         // non-OK status is the video's (or this client's) verdict and is left
         // for the chain to interpret.
-        if playability_status(&response) == Some("LOGIN_REQUIRED") && !*rotated {
+        if login_required_blames_the_visitor(&response) && !*rotated {
             identity::ban(&visitor);
             debug!(
                 client = client.name,
@@ -380,7 +377,7 @@ impl Drop for PlayerBaseOverride {
 
 /// Build the resolver's HTTP client.
 ///
-/// The visitor scrape sets its own user agent ([`IDENTITY_USER_AGENT`]) and the
+/// The visitor scrape sets its own user agent ([`FIREFOX_USER_AGENT`]) and the
 /// player request sends the client's own one explicitly, so the client itself
 /// sets no default. Timeouts mirror the metadata client: a bounded connect, and
 /// a total ceiling that is generous for one small JSON response but finite, so a
@@ -488,96 +485,17 @@ async fn post_player(
         });
     }
 
-    // Reject an oversized *declared* body before reading anything; the received
-    // bytes are counted while streaming too, because a chunked or decompressed
-    // response declares no length at all.
-    if let Some(declared) = resp.content_length() {
-        if declared > MAX_PLAYER_BODY_BYTES {
-            return Err(Error::ResponseTooLarge { size: declared });
-        }
-    }
-    let raw = read_body(resp).await?;
+    // Bounded both ways: an oversized *declared* body is refused before
+    // anything is read, and the received bytes are counted while streaming,
+    // because a chunked or decompressed response declares no length at all.
+    let raw = transport::read_body(resp, MAX_PLAYER_BODY_BYTES).await?;
 
     if !status.is_success() {
-        let message = serde_json::from_slice::<Value>(&raw)
-            .ok()
-            .map(|parsed| api_message(&parsed))
-            .filter(|message| !message.is_empty())
-            .unwrap_or_else(|| body_excerpt(&raw));
-        return Err(Error::Api {
-            status: status.as_u16(),
-            message,
-        });
+        return Err(transport::api_error(status, &raw));
     }
 
     serde_json::from_slice(&raw)
         .map_err(|e| Error::Parse(format!("player response was not JSON: {e}")))
-}
-
-/// Read a response body, refusing to buffer more than [`MAX_PLAYER_BODY_BYTES`].
-async fn read_body(mut resp: reqwest::Response) -> Result<Vec<u8>> {
-    let mut body = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
-        let received = body.len() as u64 + chunk.len() as u64;
-        if received > MAX_PLAYER_BODY_BYTES {
-            return Err(Error::ResponseTooLarge { size: received });
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
-}
-
-/// The server-provided `error.message` from a parsed error body, if any.
-fn api_message(parsed: &Value) -> String {
-    parsed
-        .get("error")
-        .and_then(|error| error.get("message"))
-        .and_then(Value::as_str)
-        .map(|message| single_line_excerpt(message, MAX_API_MESSAGE_CHARS))
-        .unwrap_or_default()
-}
-
-/// A short, single-line excerpt of a non-JSON response body, for an error
-/// message.
-fn body_excerpt(body: &[u8]) -> String {
-    single_line_excerpt(&String::from_utf8_lossy(body), MAX_ERROR_EXCERPT_CHARS)
-}
-
-/// Collapse whitespace and truncate `text` to `max` characters.
-///
-/// One pass over `chars()` with a `pending_space` flag: no `Vec<&str>` of the
-/// whole body (which would transiently allocate ~250 MB for a 32 MiB body) and
-/// no intermediate flattened `String` either. Output is bounded at
-/// `max + 1` chars (the extra is the ellipsis), and the walk stops as soon as
-/// the bound is reached, so a huge repetitive body costs almost nothing.
-fn single_line_excerpt(text: &str, max: usize) -> String {
-    let mut excerpt = String::with_capacity(max.saturating_add(1).min(text.len()));
-    let mut count = 0usize;
-    let mut pending_space = false;
-    for ch in text.chars() {
-        if ch.is_whitespace() {
-            if count > 0 {
-                pending_space = true;
-            }
-            continue;
-        }
-        if pending_space {
-            if count == max {
-                excerpt.push('…');
-                return excerpt;
-            }
-            excerpt.push(' ');
-            count += 1;
-            pending_space = false;
-        }
-        if count == max {
-            excerpt.push('…');
-            return excerpt;
-        }
-        excerpt.push(ch);
-        count += 1;
-    }
-    excerpt
 }
 
 /// The `playabilityStatus.status` string, when the response carries one.
@@ -585,6 +503,28 @@ fn playability_status(response: &Value) -> Option<&str> {
     response
         .pointer("/playabilityStatus/status")
         .and_then(Value::as_str)
+}
+
+/// Whether a `LOGIN_REQUIRED` verdict is about the anonymous visitor (worth one
+/// rotation) rather than about the video.
+///
+/// The bot check ("Sign in to confirm you're not a bot") is the visitor being
+/// flagged, and a fresh id usually clears it. An age gate ("Sign in to confirm
+/// your age", "…inappropriate for some users") is the *video's* verdict for
+/// every anonymous visitor: rotating there evicts a healthy id from the pool
+/// the metadata client shares, costs a home-page scrape and a second player
+/// request, and fails identically. An unrecognised reason keeps the historical
+/// behaviour (rotate once).
+fn login_required_blames_the_visitor(response: &Value) -> bool {
+    if playability_status(response) != Some("LOGIN_REQUIRED") {
+        return false;
+    }
+    let reason = response
+        .pointer("/playabilityStatus/reason")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    !(reason.contains("your age") || reason.contains("inappropriate"))
 }
 
 /// Reject a response the player marked as not playable.
@@ -682,12 +622,36 @@ fn audio_formats(response: &Value, client: &'static str) -> Vec<AudioStream> {
         .pointer("/streamingData/adaptiveFormats")
         .and_then(Value::as_array)
         .map(|formats| {
-            formats
+            let mut ranked: Vec<(u8, AudioStream)> = formats
                 .iter()
-                .filter_map(|entry| audio_format(entry, client))
-                .collect()
+                .filter_map(|entry| Some((variant_penalty(entry), audio_format(entry, client)?)))
+                .collect();
+            // Stable: within one penalty the response order is kept, so the
+            // selection rule (first match per itag) is unchanged for the
+            // ordinary single-variant response.
+            ranked.sort_by_key(|(penalty, _)| *penalty);
+            ranked.into_iter().map(|(_, stream)| stream).collect()
         })
         .unwrap_or_default()
+}
+
+/// How far a format entry is from "the original audio as mastered"; lower is
+/// preferred.
+///
+/// One video can list the same itag several times: once per audio track
+/// (auto-dubbed languages) and again as a dynamic-range-compressed (`isDrc`)
+/// variant. They share an itag and MIME type but are different audio with
+/// different lengths, so "the first itag 140" must not be allowed to land on a
+/// dub or a DRC rendition just because the response happened to list it first.
+/// A non-default audio track is the worse miss (wrong language), so it weighs
+/// more than DRC. Entries without these fields — the normal case — score 0.
+fn variant_penalty(entry: &Value) -> u8 {
+    let non_default_track = entry
+        .pointer("/audioTrack/audioIsDefault")
+        .and_then(Value::as_bool)
+        == Some(false);
+    let drc = entry.get("isDrc").and_then(Value::as_bool) == Some(true);
+    u8::from(non_default_track) * 2 + u8::from(drc)
 }
 
 /// Parse one `adaptiveFormats` entry into an [`AudioStream`], or `None` when it
@@ -1337,38 +1301,6 @@ mod tests {
         );
     }
 
-    /// The server-provided `error.message` is user-facing text: a huge or
-    /// multi-line value is capped and flattened instead of being copied whole.
-    #[test]
-    fn a_huge_server_error_message_is_capped_to_one_line() {
-        let huge = format!("first line\n{}", "x".repeat(10_000));
-        let parsed = json!({ "error": { "message": huge } });
-
-        let message = api_message(&parsed);
-        assert_eq!(
-            message.chars().count(),
-            MAX_API_MESSAGE_CHARS + 1,
-            "the message is capped plus the ellipsis"
-        );
-        assert!(message.starts_with("first line x"));
-        assert!(message.ends_with('…'));
-        assert!(!message.contains('\n'), "the message must be one line");
-    }
-
-    /// A huge non-JSON error body must not materialise every word before
-    /// truncating: the excerpt is one bounded pass (see `single_line_excerpt`).
-    #[test]
-    fn body_excerpt_is_bounded_on_a_large_repetitive_body() {
-        let body = vec![b'x'; 8 * 1024 * 1024];
-        let excerpt = body_excerpt(&body);
-        assert_eq!(
-            excerpt.chars().count(),
-            MAX_ERROR_EXCERPT_CHARS + 1,
-            "a repetitive body yields at most the excerpt plus the ellipsis"
-        );
-        assert!(excerpt.ends_with('…'));
-    }
-
     /// The player's unavailability reason is server text shown in a toast; it
     /// must stay one bounded line even if the response embeds newlines.
     #[test]
@@ -1390,14 +1322,6 @@ mod tests {
             "the reason must stay bounded, got {} chars",
             reason.chars().count()
         );
-    }
-
-    #[test]
-    fn single_line_excerpt_collapses_whitespace_at_the_boundary() {
-        assert_eq!(single_line_excerpt("  a \n\t b  ", 8), "a b");
-        assert_eq!(single_line_excerpt("a b c", 3), "a b…");
-        assert_eq!(single_line_excerpt("a b", 3), "a b");
-        assert_eq!(single_line_excerpt("a b", 2), "a …");
     }
 
     // -----------------------------------------------------------------------
@@ -1682,6 +1606,90 @@ mod tests {
             selected(&json!({ "playabilityStatus": { "status": "OK" } })),
             Err(Error::NoAudioFormat)
         ));
+    }
+
+    /// One itag can be listed once per audio track and again as a DRC variant.
+    /// The original (default-track, non-DRC) rendition wins whatever order the
+    /// response lists them in, while the itag preference itself is unchanged.
+    #[test]
+    fn the_original_audio_variant_wins_over_dubs_and_drc() {
+        let variant = |url: &str, default_track: Option<bool>, drc: bool| {
+            let mut entry = audio(140, AAC_MIME);
+            entry["url"] = json!(url);
+            if let Some(default_track) = default_track {
+                entry["audioTrack"] = json!({ "audioIsDefault": default_track });
+            }
+            if drc {
+                entry["isDrc"] = json!(true);
+            }
+            entry
+        };
+        let dub = variant("https://example.invalid/dub", Some(false), false);
+        let drc = variant("https://example.invalid/drc", Some(true), true);
+        let original = variant("https://example.invalid/original", Some(true), false);
+        let picked =
+            selected(&response_with(&[dub.clone(), drc.clone(), original])).expect("audio");
+        assert_eq!(picked.url, "https://example.invalid/original");
+
+        // With no original, DRC of the right track beats a dubbed track.
+        let picked = selected(&response_with(&[dub.clone(), drc])).expect("audio");
+        assert_eq!(picked.url, "https://example.invalid/drc");
+
+        // A penalised itag 140 still beats a clean lower-preference itag: the
+        // penalty orders variants, it does not reorder the itag preference.
+        let mut other = audio(139, AAC_MIME);
+        other["url"] = json!("https://example.invalid/139");
+        let picked = selected(&response_with(&[other, dub])).expect("audio");
+        assert_eq!(picked.url, "https://example.invalid/dub");
+    }
+
+    /// The signed URL is a credential: `{:?}` must never print it.
+    #[test]
+    fn debug_output_redacts_the_signed_url() {
+        let mut entry = audio(140, AAC_MIME);
+        entry["url"] = json!("https://example.invalid/secret?sig=abc");
+        let stream = selected(&response_with(&[entry])).expect("audio");
+        let shown = format!("{stream:?}");
+        assert!(
+            !shown.contains("secret") && !shown.contains("sig=abc"),
+            "{shown}"
+        );
+        assert!(shown.contains("itag: 140"), "{shown}");
+    }
+
+    /// Only a visitor-level `LOGIN_REQUIRED` (the bot check, or an unknown
+    /// reason) is worth burning a visitor id on; an age gate is the video's
+    /// verdict for every anonymous visitor.
+    #[test]
+    fn an_age_gate_does_not_blame_the_visitor() {
+        let verdict = |status: &str, reason: Option<&str>| {
+            let mut response = json!({ "playabilityStatus": { "status": status } });
+            if let Some(reason) = reason {
+                response["playabilityStatus"]["reason"] = json!(reason);
+            }
+            response
+        };
+        assert!(login_required_blames_the_visitor(&verdict(
+            "LOGIN_REQUIRED",
+            Some("Sign in to confirm you\u{2019}re not a bot")
+        )));
+        assert!(login_required_blames_the_visitor(&verdict(
+            "LOGIN_REQUIRED",
+            None
+        )));
+        assert!(!login_required_blames_the_visitor(&verdict(
+            "LOGIN_REQUIRED",
+            Some("Sign in to confirm your age")
+        )));
+        assert!(!login_required_blames_the_visitor(&verdict(
+            "LOGIN_REQUIRED",
+            Some("This video may be inappropriate for some users.")
+        )));
+        assert!(!login_required_blames_the_visitor(&verdict("OK", None)));
+        assert!(!login_required_blames_the_visitor(&verdict(
+            "UNPLAYABLE",
+            Some("Sign in")
+        )));
     }
 
     #[test]

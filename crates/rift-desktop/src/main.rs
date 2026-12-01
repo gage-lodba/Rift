@@ -132,11 +132,18 @@ fn main() -> anyhow::Result<()> {
     // refuses to start a rival audio thread/GPU context (documented in
     // docs/native-platform.md).
     let _single_instance = match single_instance::acquire() {
-        Some(guard) => guard,
-        None => {
+        Ok(guard) => guard,
+        Err(single_instance::AcquireError::AlreadyRunning) => {
             info!("another Rift instance is already running; exiting");
             eprintln!("Rift is already running.");
             return Ok(());
+        }
+        // The guard could not be created at all (unwritable data directory,
+        // full disk, bad RIFT_DATA_DIR). Starting without it risks two writers,
+        // and claiming "already running" would be a lie the user cannot act
+        // on — fail with the real reason instead.
+        Err(error @ single_instance::AcquireError::Unavailable(_)) => {
+            anyhow::bail!("{error}");
         }
     };
 
@@ -346,6 +353,13 @@ fn run_windowed(args: Args, process_start: Instant) -> anyhow::Result<()> {
     ));
     let mut app = NativeApp::new(args, process_start);
     event_loop.run_app(&mut app).context("event loop failed")?;
+    if app.device_lost {
+        // Not a clean exit: say why the window went away, and exit non-zero.
+        anyhow::bail!(
+            "the graphics device was lost (driver reset or update, or the GPU was removed); \
+             Rift had to close — start it again to pick the session back up"
+        );
+    }
     Ok(())
 }
 
@@ -363,6 +377,22 @@ struct NativeApp {
     /// Whether the window is currently shown (see [`HIDE_WINDOW_UNTIL_FIRST_FRAME`]).
     window_shown: bool,
     last_frame: Instant,
+    /// When backend events were last drained into the UI state ([`App::tick`]).
+    /// A drawn frame ticks first, so this only falls behind while no frames are
+    /// being drawn (see [`HIDDEN_TICK_INTERVAL`]).
+    last_tick: Instant,
+    /// A frame reported the graphics device lost. That is fatal by design
+    /// (`gfx::DeviceLost`): the loop exits, and [`ApplicationHandler::exiting`]
+    /// skips the renderer's normal teardown.
+    device_lost: bool,
+    /// Consecutive failed frames and when one was last logged, so a renderer
+    /// that fails every frame logs a line every few seconds, not sixty a second.
+    render_failures: u32,
+    last_render_error_log: Option<Instant>,
+    /// The last frame put nothing on screen (minimized window, or the renderer
+    /// failed). Presenting is what paces the loop to the display, so without a
+    /// present the loop is paced by [`FRAME_INTERVAL`] instead of spinning.
+    unpresented: bool,
     last_cursor: Option<CursorIcon>,
     /// Mouse position in physical px, for edge hit-testing. `None` until the
     /// window has reported a cursor position: before that, `(0, 0)` would look
@@ -394,6 +424,11 @@ impl NativeApp {
             first_frame_logged: false,
             window_shown: !HIDE_WINDOW_UNTIL_FIRST_FRAME,
             last_frame: Instant::now(),
+            last_tick: Instant::now(),
+            device_lost: false,
+            render_failures: 0,
+            last_render_error_log: None,
+            unpresented: false,
             last_cursor: None,
             mouse_physical: None,
             window_state,
@@ -456,8 +491,12 @@ impl NativeApp {
             // attribute, so do it once from the monitor's logical size.
             let scale = monitor.scale_factor();
             let screen = monitor.size().to_logical::<f64>(scale);
-            let x = ((screen.width - width as f64) * 0.5).max(0.0);
-            let y = ((screen.height - height as f64) * 0.5).max(0.0);
+            let origin = monitor.position().to_logical::<f64>(scale);
+            let (x, y) = centered_on_monitor(
+                (origin.x, origin.y),
+                (screen.width, screen.height),
+                (width as f64, height as f64),
+            );
             window.set_outer_position(LogicalPosition::new(x, y));
         }
         // The UI context's expensive part is parsing the six embedded font
@@ -566,6 +605,7 @@ impl NativeApp {
         );
 
         app.tick();
+        self.last_tick = Instant::now();
         // The titlebar draws a restore glyph while the window is maximized; the
         // state field is owned by the UI model, so mirror the window's real
         // state into it before the frame is composed (winit tracks it for us,
@@ -573,8 +613,13 @@ impl NativeApp {
         app.state.window_maximized = window.is_maximized();
         let paint = app.frame(self.input.clone());
         sync_ime_cursor(window, app.ime_cursor_area(), &mut self.last_ime_area);
-        match renderer.frame(&paint) {
+        let rendered = renderer.frame(&paint);
+        // A zero-sized (minimized) window returns `Ok` without presenting, and
+        // a failed frame presents nothing either.
+        self.unpresented = rendered.is_err() || size.width == 0 || size.height == 0;
+        match rendered {
             Ok(()) => {
+                self.render_failures = 0;
                 if !self.first_frame_logged {
                     self.first_frame_logged = true;
                     info!(
@@ -583,7 +628,27 @@ impl NativeApp {
                     );
                 }
             }
-            Err(error) => error!("render failed: {error:#}"),
+            Err(error) => {
+                self.render_failures = self.render_failures.saturating_add(1);
+                let since_last_log = self.last_render_error_log.map(|at| at.elapsed());
+                if render_error_log_due(self.render_failures, since_last_log) {
+                    self.last_render_error_log = Some(Instant::now());
+                    error!(
+                        consecutive = self.render_failures,
+                        "render failed: {error:#}"
+                    );
+                }
+                // A lost device fails every frame from here on, and there is
+                // deliberately no recovery path (see `gfx::DeviceLost`). Leave
+                // the loop instead of freezing the window and logging forever:
+                // `exiting` still saves the window geometry and lets the
+                // backend persist the session, so a restart resumes it.
+                if gfx::is_device_lost(&error) && !self.device_lost {
+                    self.device_lost = true;
+                    error!("the graphics device was lost; closing ({error:#})");
+                    event_loop.exit();
+                }
+            }
         }
         // Reveal the window with its first painted frame already in the
         // swapchain (Windows path; see HIDE_WINDOW_UNTIL_FIRST_FRAME). Showing it
@@ -604,8 +669,9 @@ impl NativeApp {
             // whatever had focus.
             window.focus_window();
         }
+        let mut pointer_handed_to_os = false;
         for command in app.take_window_commands() {
-            run_window_command(window, event_loop, command);
+            pointer_handed_to_os |= run_window_command(window, event_loop, command);
         }
         let cursor = cursor_for(app.cursor_shape, self.edge_at(window));
         if self.last_cursor != Some(cursor) {
@@ -613,7 +679,20 @@ impl NativeApp {
             self.last_cursor = Some(cursor);
         }
         self.input.end_frame();
-        window.request_redraw();
+        // After `end_frame` (which clears the one-frame edges), so the flag this
+        // raises is seen by the *next* frame instead of being wiped here.
+        if pointer_handed_to_os {
+            apply_pointer_grab_lost(&mut self.input);
+        }
+        // Chain the next frame directly only when this one was presented: the
+        // present blocks on the display, which is the loop's pacing. Without it
+        // (minimized, or the renderer failing) an immediate redraw would run
+        // tick + a full UI build flat out — a pegged core, and one
+        // `render failed` log line per iteration — so `about_to_wait` paces
+        // those frames on its timer instead.
+        if !self.unpresented {
+            window.request_redraw();
+        }
     }
 
     /// Which window edge the pointer is over (for the undecorated resize border).
@@ -623,27 +702,65 @@ impl NativeApp {
         let mouse = self.mouse_physical?;
         let size = window.inner_size();
         let scale = window.scale_factor();
-        let x = mouse.x / scale;
-        let y = mouse.y / scale;
-        let width = size.width as f64 / scale;
-        let height = size.height as f64 / scale;
-        let border = RESIZE_BORDER as f64;
-        let left = x <= border;
-        let right = x >= width - border;
-        let top = y <= border;
-        let bottom = y >= height - border;
-        match (left, right, top, bottom) {
-            (true, _, true, _) => Some(ResizeEdge::TopLeft),
-            (_, true, true, _) => Some(ResizeEdge::TopRight),
-            (true, _, _, true) => Some(ResizeEdge::BottomLeft),
-            (_, true, _, true) => Some(ResizeEdge::BottomRight),
-            (true, _, _, _) => Some(ResizeEdge::Left),
-            (_, true, _, _) => Some(ResizeEdge::Right),
-            (_, _, true, _) => Some(ResizeEdge::Top),
-            (_, _, _, true) => Some(ResizeEdge::Bottom),
-            _ => None,
-        }
+        resize_edge(
+            (mouse.x / scale, mouse.y / scale),
+            (size.width as f64 / scale, size.height as f64 / scale),
+            window.is_maximized() || window.fullscreen().is_some(),
+        )
     }
+}
+
+/// The resize edge under a pointer at logical `(x, y)` in a window of logical
+/// `(width, height)`, or `None` away from the border.
+///
+/// A maximized or fullscreen window has no resize border: its edges are the
+/// screen edges, exactly where the pointer lands when it is flung at the Close
+/// button, the top of the titlebar or the scrollbar. Treating that strip as a
+/// border there swallowed those presses (and showed resize arrows over them).
+fn resize_edge(
+    (x, y): (f64, f64),
+    (width, height): (f64, f64),
+    fills_screen: bool,
+) -> Option<ResizeEdge> {
+    if fills_screen {
+        return None;
+    }
+    let border = RESIZE_BORDER as f64;
+    let left = x <= border;
+    let right = x >= width - border;
+    let top = y <= border;
+    let bottom = y >= height - border;
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(ResizeEdge::TopLeft),
+        (_, true, true, _) => Some(ResizeEdge::TopRight),
+        (true, _, _, true) => Some(ResizeEdge::BottomLeft),
+        (_, true, _, true) => Some(ResizeEdge::BottomRight),
+        (true, _, _, _) => Some(ResizeEdge::Left),
+        (_, true, _, _) => Some(ResizeEdge::Right),
+        (_, _, true, _) => Some(ResizeEdge::Top),
+        (_, _, _, true) => Some(ResizeEdge::Bottom),
+        _ => None,
+    }
+}
+
+/// Whether the held modifiers make a key press a shortcut rather than text.
+///
+/// A "pure" shortcut modifier suppresses text (Ctrl+C, Alt+F4, Cmd+Q must stay
+/// shortcuts and not type). Two layout mechanisms use the same keys to *type*
+/// and must not be suppressed:
+///
+/// * AltGr is reported as ctrl+alt on Windows; treating that pair as a
+///   shortcut would make '@', '{', '€', … untypable on many layouts.
+/// * On macOS, Option is the third-level shift: Option+L / Option+2 / … produce
+///   '@', '{', '[', '€' on many non-US layouts, so `alt` alone is not a
+///   shortcut modifier there (Cmd and Ctrl still are).
+fn is_shortcut_chord(modifiers: Modifiers, macos: bool) -> bool {
+    let alt_graph = modifiers.ctrl && modifiers.alt;
+    if alt_graph {
+        return false;
+    }
+    let alt_is_shortcut = modifiers.alt && !macos;
+    modifiers.ctrl || modifiers.super_key || alt_is_shortcut
 }
 
 impl ApplicationHandler for NativeApp {
@@ -671,13 +788,10 @@ impl ApplicationHandler for NativeApp {
             return;
         }
         match event {
-            WindowEvent::CloseRequested => {
-                // Remember the live geometry one last time (the close may have
-                // arrived between a move/resize and its tracked event).
-                window_state::track(&window, &mut self.window_state);
-                window_state::save_on_exit(&self.window_state);
-                event_loop.exit();
-            }
+            // Every way out (the OS close request here, the titlebar's own
+            // Close button, a fatal startup error) ends in `exiting`, which
+            // records and saves the window geometry exactly once.
+            WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
                 self.input.viewport = logical_viewport(&window, size);
                 if let Some(renderer) = self.renderer.as_mut() {
@@ -773,15 +887,11 @@ impl ApplicationHandler for NativeApp {
                 }
                 // `event.text` is what the OS keyboard layout produced, so it is
                 // also valid on OS key-repeat events: a held key must type
-                // repeatedly in a focused text field. A "pure" shortcut modifier
-                // suppresses text (Ctrl+C, Alt+F4, Cmd+Q must stay shortcuts and
-                // not type), but AltGr is reported as ctrl+alt on Windows, and
-                // treating that pair as a shortcut would make '@', '{', '€', …
-                // untypable on many layouts — so ctrl+alt still types. Control
-                // characters (e.g. Ctrl+letter on X11) are dropped separately.
-                let alt_graph = modifiers.ctrl && modifiers.alt;
-                let shortcut_modifier =
-                    !alt_graph && (modifiers.ctrl || modifiers.alt || modifiers.super_key);
+                // repeatedly in a focused text field. Shortcut chords do not
+                // type (see `is_shortcut_chord` for the AltGr / macOS Option
+                // exceptions). Control characters (e.g. Ctrl+letter on X11) are
+                // dropped separately.
+                let shortcut_modifier = is_shortcut_chord(modifiers, cfg!(target_os = "macos"));
                 if pressed && !shortcut_modifier {
                     if let Some(text) = &event.text {
                         push_ime_text(&mut self.input, text);
@@ -823,19 +933,53 @@ impl ApplicationHandler for NativeApp {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         // ~60 fps while visible; the UI is cheap and animations/toasts need a
         // steady clock. When occluded, winit stops delivering RedrawRequested.
-        event_loop.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + Duration::from_millis(16),
-        ));
-        if let Some(window) = &self.window {
-            window.request_redraw();
+        //
+        // No frames also means nothing drains the backend's event channel or
+        // runs the reachability probe (both live in `App::tick`), so a hidden
+        // window would let hours of progress/queue/library events pile up and
+        // replay them in one burst when it is shown again. Tick on a slow
+        // timer whenever the frame path has not done it recently.
+        if hidden_tick_due(self.last_tick.elapsed()) {
+            if let Some(app) = self.app.as_mut() {
+                app.tick();
+            }
+            self.last_tick = Instant::now();
+        }
+        let since_last_frame = self.last_frame.elapsed();
+        if redraw_due(self.unpresented, since_last_frame) {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + FRAME_INTERVAL));
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
+        } else {
+            // Unpresented frames: sleep out the rest of the interval.
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + FRAME_INTERVAL.saturating_sub(since_last_frame),
+            ));
         }
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         // Release GPU resources before the window (and its surface) goes away,
         // persist the window geometry, then stop backend threads cleanly.
+        //
+        // Remember the live geometry one last time: an exit can arrive between
+        // a move/resize and its tracked event, and the titlebar's Close button
+        // (the normal way out of this undecorated window) exits without any
+        // window event at all. Saving here, and only here, also means one write
+        // per exit instead of one from `CloseRequested` plus this one.
+        if let Some(window) = self.window.as_ref() {
+            window_state::track(window, &mut self.window_state);
+        }
         window_state::save_on_exit(&self.window_state);
-        if let Some(renderer) = self.renderer.as_mut() {
+        if self.device_lost {
+            // The normal teardown waits on the device (`shutdown`, and the
+            // drops of the frame futures and the swapchain behind it), and
+            // vulkano *unwraps* those waits: on a lost device they panic. The
+            // device is gone and the process is about to end, so the dead
+            // renderer is leaked instead of destroyed.
+            std::mem::forget(self.renderer.take());
+        } else if let Some(renderer) = self.renderer.as_mut() {
             renderer.shutdown();
         }
         if let Some(app) = self.app.as_mut() {
@@ -848,6 +992,56 @@ impl ApplicationHandler for NativeApp {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Top-left position that centres a window of `window` size on a monitor whose
+/// top-left corner is `origin` in the desktop's coordinate space.
+///
+/// The monitor's own origin matters: the primary monitor is not always at
+/// `(0, 0)` (a second display placed to its left or above shifts it), and
+/// centring from the size alone put the first-launch window on that other
+/// display. A window larger than the monitor is pinned to the monitor's corner
+/// rather than hanging off its top/left.
+fn centered_on_monitor(origin: (f64, f64), screen: (f64, f64), window: (f64, f64)) -> (f64, f64) {
+    (
+        origin.0 + ((screen.0 - window.0) * 0.5).max(0.0),
+        origin.1 + ((screen.1 - window.1) * 0.5).max(0.0),
+    )
+}
+
+/// How often a renderer that keeps failing is logged.
+const RENDER_ERROR_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Whether a failed frame should be logged: the first of a streak always, the
+/// rest at most once per [`RENDER_ERROR_LOG_INTERVAL`]. A renderer that fails
+/// every frame would otherwise write a line per frame for as long as it is
+/// broken.
+fn render_error_log_due(consecutive_failures: u32, since_last_log: Option<Duration>) -> bool {
+    consecutive_failures <= 1
+        || since_last_log.is_none_or(|elapsed| elapsed >= RENDER_ERROR_LOG_INTERVAL)
+}
+
+/// How stale [`App::tick`] may get before the event loop runs it without a
+/// frame. Far longer than a frame, so a visible window (which ticks every
+/// frame) never takes this path; short enough that a hidden one stays current.
+const HIDDEN_TICK_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Whether the event loop should drain backend events itself because no frame
+/// has done so for [`HIDDEN_TICK_INTERVAL`].
+fn hidden_tick_due(since_last_tick: Duration) -> bool {
+    since_last_tick >= HIDDEN_TICK_INTERVAL
+}
+
+/// The loop's frame interval when the display is not pacing it (~60 fps).
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Whether `about_to_wait` should request a redraw now.
+///
+/// While frames are being presented the answer is always yes (the present
+/// itself is the throttle). Once a frame went unpresented, a redraw is only due
+/// when a full [`FRAME_INTERVAL`] has passed since the last one.
+fn redraw_due(unpresented: bool, since_last_frame: Duration) -> bool {
+    !unpresented || since_last_frame >= FRAME_INTERVAL
+}
+
 fn logical_viewport(window: &Window, size: PhysicalSize<u32>) -> Rect {
     let scale = window.scale_factor() as f32;
     Rect::new(
@@ -858,19 +1052,35 @@ fn logical_viewport(window: &Window, size: PhysicalSize<u32>) -> Rect {
     )
 }
 
-fn run_window_command(window: &Window, event_loop: &ActiveEventLoop, command: WindowCommand) {
+/// Run one window command. Returns `true` when the command handed the pointer
+/// to the OS for an interactive move/resize, which voids the UI's press latch
+/// (see [`apply_pointer_grab_lost`]).
+fn run_window_command(
+    window: &Window,
+    event_loop: &ActiveEventLoop,
+    command: WindowCommand,
+) -> bool {
     match command {
-        WindowCommand::Drag => {
-            if let Err(error) = window.drag_window() {
+        WindowCommand::Drag => match window.drag_window() {
+            Ok(()) => true,
+            Err(error) => {
                 warn!("window drag failed: {error}");
+                false
             }
+        },
+        WindowCommand::Minimize => {
+            window.set_minimized(true);
+            false
         }
-        WindowCommand::Minimize => window.set_minimized(true),
-        WindowCommand::ToggleMaximize => window.set_maximized(!window.is_maximized()),
-        WindowCommand::Close => event_loop.exit(),
-        WindowCommand::BeginResize(edge) => {
-            run_resize(window, edge);
+        WindowCommand::ToggleMaximize => {
+            window.set_maximized(!window.is_maximized());
+            false
         }
+        WindowCommand::Close => {
+            event_loop.exit();
+            false
+        }
+        WindowCommand::BeginResize(edge) => run_resize(window, edge),
     }
 }
 
@@ -984,6 +1194,24 @@ fn map_key(key: &WinitKey) -> Option<Key> {
 /// click after refocusing is a fresh press instead of a swallowed one.
 fn apply_focus_lost(input: &mut InputState) {
     input.keys.clear();
+    apply_pointer_grab_lost(input);
+}
+
+/// Void the held pointer state after the OS took the pointer away.
+///
+/// An interactive window move/resize (`Window::drag_window` /
+/// `drag_resize_window`) hands the pointer grab to the compositor or window
+/// manager, and the button release that ends the gesture goes to *it*: Wayland
+/// and X11 deliver none to the client, and winit documents the same for macOS.
+/// Without this the titlebar's press stays latched (`mouse_left_down` true, the
+/// UI's `active` widget set) and the first click after every window move is
+/// swallowed, exactly the failure the focus-loss path exists to prevent — so it
+/// is handled the same way: buttons are released **without a synthetic release
+/// edge** and the one-frame [`InputState::focus_lost`] flag tells
+/// `Ui::begin_frame` (and the retained drag latches in the screens) to drop the
+/// stale press. A platform that does deliver the release afterwards only adds a
+/// release edge nothing is latched on.
+fn apply_pointer_grab_lost(input: &mut InputState) {
     input.mouse_left_down = false;
     input.mouse_right_down = false;
     input.mouse_middle_down = false;
@@ -1069,5 +1297,138 @@ mod tests {
             "no synthetic release edge; the UI clears its latch instead"
         );
         assert!(input.keys.is_empty(), "held keys are released");
+    }
+
+    /// The 5 px border resizes a normal window but must not exist on a
+    /// maximized/fullscreen one, where it sits under the Close button, the top
+    /// of the titlebar and the scrollbar.
+    #[test]
+    fn a_window_that_fills_the_screen_has_no_resize_border() {
+        let size = (1160.0, 740.0);
+        let corner = (1158.0, 2.0);
+        assert!(matches!(
+            resize_edge(corner, size, false),
+            Some(ResizeEdge::TopRight)
+        ));
+        assert!(matches!(
+            resize_edge((600.0, 3.0), size, false),
+            Some(ResizeEdge::Top)
+        ));
+        assert!(resize_edge((600.0, 300.0), size, false).is_none());
+        for point in [corner, (600.0, 3.0), (2.0, 300.0), (600.0, 738.0)] {
+            assert!(
+                resize_edge(point, size, true).is_none(),
+                "no border at {point:?} while maximized"
+            );
+        }
+    }
+
+    /// A window move/resize hands the pointer to the OS and its release never
+    /// reaches us: the held buttons are dropped without a release edge and the
+    /// UI is told to drop its press latch. Keyboard state is left alone (unlike
+    /// a focus loss).
+    #[test]
+    fn a_pointer_grab_handed_to_the_os_releases_buttons_without_an_edge() {
+        let held_key = KeyInput {
+            key: Key::Space,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::default(),
+        };
+        let mut input = InputState {
+            mouse_left_down: true,
+            mouse_right_down: true,
+            keys: vec![held_key],
+            ..InputState::default()
+        };
+        apply_pointer_grab_lost(&mut input);
+        assert!(!input.mouse_left_down && !input.mouse_right_down);
+        assert!(!input.mouse_left_released, "no synthetic release edge");
+        assert!(input.focus_lost, "the UI drops its press latch next frame");
+        assert_eq!(input.keys.len(), 1, "key events are not a pointer matter");
+    }
+
+    /// A renderer failing every frame logs the first failure and then
+    /// periodically, not every frame.
+    #[test]
+    fn repeated_render_errors_are_logged_at_a_bounded_rate() {
+        assert!(render_error_log_due(1, None), "the first failure is logged");
+        assert!(
+            render_error_log_due(1, Some(Duration::from_millis(10))),
+            "a new streak is logged even right after the last one"
+        );
+        assert!(!render_error_log_due(2, Some(Duration::from_millis(16))));
+        assert!(!render_error_log_due(300, Some(Duration::from_secs(4))));
+        assert!(render_error_log_due(300, Some(RENDER_ERROR_LOG_INTERVAL)));
+    }
+
+    /// A drawn frame ticks the app, so the event loop only ticks on its own
+    /// once frames have stopped for a while (a hidden/occluded window).
+    #[test]
+    fn the_event_loop_ticks_only_when_frames_have_stopped() {
+        assert!(!hidden_tick_due(Duration::ZERO));
+        assert!(!hidden_tick_due(FRAME_INTERVAL));
+        assert!(hidden_tick_due(HIDDEN_TICK_INTERVAL));
+        assert!(hidden_tick_due(Duration::from_secs(60)));
+    }
+
+    /// First-launch centring is relative to the primary monitor's own origin,
+    /// which is not `(0, 0)` when another display sits to its left or above.
+    #[test]
+    fn first_launch_centring_respects_the_monitor_origin() {
+        let window = (1160.0, 740.0);
+        assert_eq!(
+            centered_on_monitor((0.0, 0.0), (1920.0, 1080.0), window),
+            (380.0, 170.0)
+        );
+        assert_eq!(
+            centered_on_monitor((1920.0, -200.0), (2560.0, 1440.0), window),
+            (1920.0 + 700.0, -200.0 + 350.0)
+        );
+        // Larger than the monitor: pinned to its corner, not off-screen.
+        assert_eq!(
+            centered_on_monitor((1920.0, 0.0), (800.0, 600.0), window),
+            (1920.0, 0.0)
+        );
+    }
+
+    /// A presented frame is paced by the display, so the next one is always
+    /// due; an unpresented one (minimized, renderer failing) must wait out the
+    /// frame interval instead of spinning the loop.
+    #[test]
+    fn unpresented_frames_are_paced_by_the_timer() {
+        assert!(redraw_due(false, Duration::ZERO));
+        assert!(redraw_due(false, Duration::from_millis(3)));
+        assert!(!redraw_due(true, Duration::ZERO));
+        assert!(!redraw_due(true, FRAME_INTERVAL - Duration::from_millis(1)));
+        assert!(redraw_due(true, FRAME_INTERVAL));
+        assert!(redraw_due(true, Duration::from_secs(1)));
+    }
+
+    /// Shortcut chords do not type, but the two "third level" mechanisms do:
+    /// AltGr (ctrl+alt) everywhere and Option (alt alone) on macOS.
+    #[test]
+    fn layout_modifiers_still_type_text() {
+        let mods = |ctrl, alt, super_key| Modifiers {
+            ctrl,
+            alt,
+            super_key,
+            ..Modifiers::default()
+        };
+        for macos in [false, true] {
+            assert!(!is_shortcut_chord(Modifiers::default(), macos));
+            assert!(is_shortcut_chord(mods(true, false, false), macos), "Ctrl");
+            assert!(is_shortcut_chord(mods(false, false, true), macos), "Super");
+            assert!(!is_shortcut_chord(mods(true, true, false), macos), "AltGr");
+        }
+        assert!(is_shortcut_chord(mods(false, true, false), false), "Alt");
+        assert!(
+            !is_shortcut_chord(mods(false, true, false), true),
+            "Option composes characters on macOS"
+        );
+        assert!(
+            is_shortcut_chord(mods(false, true, true), true),
+            "Cmd+Option is still a shortcut"
+        );
     }
 }

@@ -29,12 +29,15 @@
 //! ```text
 //! fn main() -> anyhow::Result<()> {
 //!     let _instance = match single_instance::acquire() {
-//!         Some(instance) => instance,
-//!         None => {
+//!         Ok(instance) => instance,
+//!         Err(AcquireError::AlreadyRunning) => {
 //!             // Another Rift owns the audio device and library files.
 //!             eprintln!("Rift is already running.");
 //!             return Ok(());
 //!         }
+//!         // The guard itself could not be created (unwritable data directory,
+//!         // full disk): say so instead of claiming Rift is running.
+//!         Err(error @ AcquireError::Unavailable(_)) => anyhow::bail!("{error}"),
 //!     };
 //!     // ... run the app ...
 //! }
@@ -82,6 +85,38 @@ fn lock_path() -> Option<std::path::PathBuf> {
         })
 }
 
+/// Why the single-instance guard could not be taken.
+///
+/// The two cases need different answers from the caller: `AlreadyRunning` is
+/// the ordinary "a second launch exits quietly", while `Unavailable` is an
+/// environment fault (the lock file cannot be created or locked — an unwritable
+/// or read-only data directory, a full disk, a bad `RIFT_DATA_DIR`). Reporting
+/// the latter as "Rift is already running" left the app unable to start with a
+/// message that sent the user looking for a process that does not exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcquireError {
+    /// Another process holds the guard.
+    AlreadyRunning,
+    /// The guard resource could not be created or locked; the reason is
+    /// human-readable and names the resource.
+    Unavailable(String),
+}
+
+impl std::fmt::Display for AcquireError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AlreadyRunning => f.write_str("Rift is already running."),
+            Self::Unavailable(reason) => write!(
+                f,
+                "Rift could not take its single-instance lock ({reason}). Check that the data \
+                 directory is writable, or set RIFT_DATA_DIR to one that is."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AcquireError {}
+
 /// RAII holder of the single-instance lock.
 ///
 /// Acquire it once at the start of the process and keep it alive; dropping it
@@ -93,52 +128,51 @@ pub struct SingleInstance {
 impl SingleInstance {
     /// Try to become the one running instance.
     ///
-    /// `None` means another instance already holds the lock (or the platform
-    /// resource could not be created — treated conservatively as "busy"; the
-    /// caller should exit rather than risk two writers).
-    pub fn acquire() -> Option<Self> {
+    /// [`AcquireError::AlreadyRunning`] means another instance holds the lock;
+    /// [`AcquireError::Unavailable`] means the platform resource could not be
+    /// created. The caller should not start in either case (two writers are
+    /// worse than none), but it must report them differently.
+    ///
+    /// # Errors
+    ///
+    /// [`AcquireError::AlreadyRunning`] when another process holds the guard;
+    /// [`AcquireError::Unavailable`] when the lock file or mutex could not be
+    /// created or locked.
+    pub fn acquire() -> Result<Self, AcquireError> {
         acquire_platform().map(|guard| Self { _guard: guard })
     }
 }
 
 /// Convenience wrapper for [`SingleInstance::acquire`].
-pub fn acquire() -> Option<SingleInstance> {
+///
+/// # Errors
+///
+/// See [`SingleInstance::acquire`].
+pub fn acquire() -> Result<SingleInstance, AcquireError> {
     SingleInstance::acquire()
 }
 
-/// Diagnostic probe: is another process holding the guard right now?
-///
-/// This briefly acquires and releases the lock when nothing else holds it, so it
-/// is only suitable for logging/diagnostics — the startup path must call
-/// [`acquire`] and hold the result.
-#[must_use]
-pub fn is_already_running() -> bool {
-    match SingleInstance::acquire() {
-        Some(instance) => {
-            drop(instance);
-            false
-        }
-        None => true,
-    }
-}
-
-fn acquire_platform() -> Option<platform::Guard> {
+fn acquire_platform() -> Result<platform::Guard, AcquireError> {
     #[cfg(windows)]
     {
         platform::Guard::acquire(&instance_name())
     }
     #[cfg(unix)]
     {
-        platform::Guard::acquire(&lock_path()?)
+        let path = lock_path().ok_or_else(|| {
+            AcquireError::Unavailable("no location for the lock file could be resolved".to_owned())
+        })?;
+        platform::Guard::acquire(&path)
     }
     #[cfg(not(any(windows, unix)))]
     {
-        Some(platform::Guard)
+        Ok(platform::Guard)
     }
 }
 
 #[cfg(windows)]
 mod platform {
+    use super::AcquireError;
     use std::ffi::c_void;
     use std::ptr;
 
@@ -164,9 +198,9 @@ mod platform {
     impl Guard {
         /// Create/open the named mutex.
         ///
-        /// Returns `None` when another process already owns it, and also when
-        /// the OS refuses to create the object (conservative: don't start).
-        pub fn acquire(name: &str) -> Option<Self> {
+        /// `AlreadyRunning` when another process already owns it; `Unavailable`
+        /// when the OS refuses to create the object.
+        pub fn acquire(name: &str) -> Result<Self, AcquireError> {
             let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
             // `GetLastError` after `CreateMutexW` must describe this call, not a
             // previous one; reset it first so a stale value can't fake
@@ -188,7 +222,9 @@ mod platform {
                     "could not create the single-instance mutex (Win32 error {error}); \
                      refusing to start a second writer"
                 );
-                return None;
+                return Err(AcquireError::Unavailable(format!(
+                    "could not create the mutex {name:?}: Win32 error {error}"
+                )));
             }
             // SAFETY: no arguments; reads the last-error value set by the
             // `CreateMutexW` call above.
@@ -200,9 +236,9 @@ mod platform {
                 // `CreateMutexW`, so this is its matching release; it is not used
                 // afterwards.
                 unsafe { CloseHandle(handle) };
-                return None;
+                return Err(AcquireError::AlreadyRunning);
             }
-            Some(Self(handle))
+            Ok(Self(handle))
         }
     }
 
@@ -221,6 +257,7 @@ mod platform {
 
 #[cfg(unix)]
 mod platform {
+    use super::AcquireError;
     use std::fs::{File, OpenOptions};
     use std::os::unix::io::AsRawFd;
     use std::path::Path;
@@ -241,10 +278,19 @@ mod platform {
     impl Guard {
         /// Open/create `lock_path` and take a non-blocking exclusive lock.
         ///
-        /// `None` means another process holds it (or the lock file cannot be
-        /// created, which is treated the same conservatively).
-        pub fn acquire(lock_path: &Path) -> Option<Self> {
+        /// `AlreadyRunning` only when the kernel says another holder has the
+        /// lock (`EWOULDBLOCK`). Every other failure — the directory or file
+        /// cannot be created or opened, or `flock` fails for another reason —
+        /// is `Unavailable` with the path and OS error, so the caller can tell
+        /// the user what is actually wrong.
+        pub fn acquire(lock_path: &Path) -> Result<Self, AcquireError> {
+            let unavailable = |what: &str, error: &std::io::Error| {
+                tracing::warn!("{what} {}: {error}", lock_path.display());
+                AcquireError::Unavailable(format!("{what} {}: {error}", lock_path.display()))
+            };
             if let Some(parent) = lock_path.parent() {
+                // A failure here surfaces through the `open` below, which
+                // reports the path the user can act on.
                 let _ = std::fs::create_dir_all(parent);
             }
             let file = OpenOptions::new()
@@ -253,26 +299,21 @@ mod platform {
                 .read(true)
                 .write(true)
                 .open(lock_path)
-                .ok()?;
+                .map_err(|error| unavailable("could not open the lock file", &error))?;
             // SAFETY: `file` owns a valid, open file descriptor for the duration
             // of the call; `flock` only reads that descriptor and never retains
-            // it. A failure is reported as "not locked" (conservative).
+            // it.
             let locked = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0;
             if locked {
-                Some(Self { _file: file })
+                return Ok(Self { _file: file });
+            }
+            // Read immediately after the failed call, before anything else can
+            // overwrite errno.
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                Err(AcquireError::AlreadyRunning)
             } else {
-                // `WouldBlock` is the expected "another instance holds the lock".
-                // Any other error (e.g. a lock file owned by another user in a
-                // shared temp directory) is still treated as busy — starting two
-                // writers would be worse — but it deserves a diagnostic.
-                let error = std::io::Error::last_os_error();
-                if error.kind() != std::io::ErrorKind::WouldBlock {
-                    tracing::warn!(
-                        "could not lock {}: {error}; treating the instance guard as held",
-                        lock_path.display()
-                    );
-                }
-                None
+                Err(unavailable("could not lock", &error))
             }
         }
     }
@@ -285,8 +326,8 @@ mod platform {
     pub struct Guard;
 
     impl Guard {
-        pub fn acquire(_resource: &str) -> Option<Self> {
-            Some(Self)
+        pub fn acquire(_resource: &str) -> Result<Self, super::AcquireError> {
+            Ok(Self)
         }
     }
 }
@@ -328,12 +369,15 @@ mod tests {
         );
         let first = platform::Guard::acquire(&name).expect("the first holder wins");
         assert!(
-            platform::Guard::acquire(&name).is_none(),
+            matches!(
+                platform::Guard::acquire(&name),
+                Err(AcquireError::AlreadyRunning)
+            ),
             "a second holder must be refused"
         );
         drop(first);
         assert!(
-            platform::Guard::acquire(&name).is_some(),
+            platform::Guard::acquire(&name).is_ok(),
             "dropping the guard must release the name"
         );
     }
@@ -353,34 +397,61 @@ mod tests {
 
         let first = platform::Guard::acquire(&path).expect("the first holder wins");
         assert!(
-            platform::Guard::acquire(&path).is_none(),
-            "a second holder must be refused"
+            matches!(
+                platform::Guard::acquire(&path),
+                Err(AcquireError::AlreadyRunning)
+            ),
+            "a second holder must be refused as already running"
         );
         drop(first);
         assert!(
-            platform::Guard::acquire(&path).is_some(),
+            platform::Guard::acquire(&path).is_ok(),
             "dropping the guard must release the lock"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The module-level API must compile and agree with the platform guard: two
-    /// acquisitions in one process cannot both be the single instance.
-    ///
-    /// Skips when a real Rift instance is already running on the machine (that
-    /// is the correct `None`, and the test cannot distinguish it from a bug).
+    /// A lock file that cannot be created is an environment fault, not a
+    /// running instance: it must be reported as `Unavailable` with the path, so
+    /// `main` does not print "Rift is already running." for an unwritable data
+    /// directory.
+    #[cfg(unix)]
     #[test]
-    fn the_public_guard_is_exclusive_within_a_process() {
-        let first = match SingleInstance::acquire() {
-            Some(instance) => instance,
-            None => return, // another Rift really is running; nothing to assert
-        };
-        assert!(is_already_running(), "a held guard must read as running");
-        drop(first);
-        assert!(
-            SingleInstance::acquire().is_some(),
-            "the guard must be re-acquirable after release"
-        );
+    fn an_uncreatable_lock_file_is_unavailable_not_already_running() {
+        let dir = std::env::temp_dir().join(format!(
+            "rift-single-instance-{}-{}",
+            std::process::id(),
+            unique()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        // A regular file where the lock's parent directory should be: the lock
+        // file cannot be created under it, whatever the user's privileges.
+        let blocker = dir.join("not-a-directory");
+        std::fs::write(&blocker, b"").expect("create blocker file");
+        let path = blocker.join(".single-instance.lock");
+
+        match platform::Guard::acquire(&path) {
+            Err(AcquireError::Unavailable(reason)) => {
+                assert!(
+                    reason.contains("not-a-directory"),
+                    "the reason names the path: {reason}"
+                );
+                let shown = AcquireError::Unavailable(reason).to_string();
+                assert!(!shown.contains("already running"), "{shown}");
+            }
+            Err(AcquireError::AlreadyRunning) => {
+                panic!("an uncreatable lock file must not read as a running instance")
+            }
+            Ok(_) => panic!("the lock cannot be created under a regular file"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // There is deliberately no test of the argument-less `SingleInstance::acquire`
+    // here: it locks the *real* data directory, so a test of it would create
+    // files in the user's profile (and pass vacuously whenever a real Rift was
+    // running). The platform guards above cover the exclusivity it forwards to,
+    // against a throwaway path/name.
 }

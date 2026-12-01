@@ -193,6 +193,17 @@ impl CoverTracker {
         }
     }
 
+    /// Forget every remembered failure, so those URLs are fetched again.
+    ///
+    /// Called when the network comes back: a cover that failed while offline
+    /// failed for a reason that no longer holds, and "never retried" would leave
+    /// the fallback tiles up until restart. A URL that is genuinely dead costs
+    /// one more attempt per reconnect, not one per frame.
+    pub fn forget_failures(&mut self) {
+        self.failed.clear();
+        self.failed_order.clear();
+    }
+
     /// Whether a fetch for `url` is currently in flight.
     pub fn is_in_flight(&self, url: &str) -> bool {
         self.in_flight.contains(url)
@@ -327,6 +338,17 @@ mod tests {
         assert!(tracker.is_failed("bad"));
         assert_eq!(tracker.request("bad"), CoverRequest::Failed);
         assert_eq!(tracker.request("bad"), CoverRequest::Failed);
+    }
+
+    #[test]
+    fn forgetting_failures_allows_one_more_attempt() {
+        let mut tracker = CoverTracker::default();
+        tracker.finish("bad", false);
+        assert_eq!(tracker.request("bad"), CoverRequest::Failed);
+        tracker.forget_failures();
+        assert!(!tracker.is_failed("bad"));
+        assert_eq!(tracker.request("bad"), CoverRequest::Fetch);
+        assert_eq!(tracker.request("bad"), CoverRequest::InFlight);
     }
 
     #[test]

@@ -321,7 +321,21 @@ pub struct Fonts {
     scale: f32,
     rasterized: u64,
     overflowed: bool,
+    /// Frames begun so far (see [`Fonts::begin_frame`]).
+    frame: u64,
+    /// The frame the atlas was last emptied because it was full at its maximum
+    /// size, for [`ATLAS_RESET_COOLDOWN_FRAMES`].
+    last_atlas_reset: Option<u64>,
 }
+
+/// Fewest frames between two "atlas is full, start over" resets.
+///
+/// A reset costs a full re-rasterisation of everything on screen plus a whole
+/// atlas upload (16 MiB at the maximum size). One is fine; one *per frame* —
+/// which is what a single frame needing more glyphs than the atlas can hold
+/// would otherwise cause — is not. Between resets the glyphs that do not fit
+/// are skipped, as before.
+const ATLAS_RESET_COOLDOWN_FRAMES: u64 = 120;
 
 impl Fonts {
     /// Load the embedded fonts.
@@ -350,6 +364,8 @@ impl Fonts {
             scale: 1.0,
             rasterized: 0,
             overflowed: false,
+            frame: 0,
+            last_atlas_reset: None,
         }
     }
 
@@ -388,14 +404,40 @@ impl Fonts {
         self.overflowed
     }
 
-    /// Start-of-frame housekeeping: grow the atlas if a glyph did not fit last
-    /// frame. Growing invalidates all cached UVs, so the slot cache is dropped
-    /// (metrics are kept and cheap to reuse).
+    /// Start-of-frame housekeeping: make room if a glyph did not fit last
+    /// frame.
+    ///
+    /// The atlas grows while it can. Once it is at its maximum size it is
+    /// emptied instead (at most once per [`ATLAS_RESET_COOLDOWN_FRAMES`]): the
+    /// packer cannot evict single glyphs, and without this a full atlas skipped
+    /// every *new* glyph for the rest of the session — text in a size, weight or
+    /// character not seen before simply stayed blank until restart. Either way
+    /// all cached UVs are invalid afterwards, so the slot cache is dropped
+    /// (metrics are kept and cheap to reuse) and this frame rasterises what it
+    /// actually draws. Doing it here, at the frame boundary, means no quad
+    /// already emitted this frame points at a slot that has moved.
     pub fn begin_frame(&mut self) {
-        if self.atlas.growth_pending() && self.atlas.grow() {
-            self.slots.clear();
+        self.frame = self.frame.wrapping_add(1);
+        if self.atlas.growth_pending() {
+            if self.atlas.grow() {
+                self.slots.clear();
+            } else if self.atlas_reset_due() {
+                tracing::debug!(
+                    glyphs = self.slots.len(),
+                    "glyph atlas full at its maximum size; starting over"
+                );
+                self.atlas.reset();
+                self.slots.clear();
+                self.last_atlas_reset = Some(self.frame);
+            }
         }
         self.overflowed = false;
+    }
+
+    /// Whether a full-at-maximum atlas may be emptied on this frame.
+    fn atlas_reset_due(&self) -> bool {
+        self.last_atlas_reset
+            .is_none_or(|last| self.frame.wrapping_sub(last) >= ATLAS_RESET_COOLDOWN_FRAMES)
     }
 
     /// Build the atlas update for the renderer if its pixels changed.
@@ -476,12 +518,24 @@ impl Fonts {
         Some(g)
     }
 
-    /// Advance width of one character in logical px (unknown glyphs advance like
-    /// a space so text does not collapse).
+    /// The face's `.notdef` glyph ("tofu") metrics, when it has a visible
+    /// outline to draw for a character the face does not cover.
+    fn missing_glyph(&mut self, face: u8, px: u32) -> Option<GlyphMetrics> {
+        self.glyph_metrics(face, 0, px)
+            .filter(|m| m.w > 0.0 && m.h > 0.0)
+    }
+
+    /// Advance width of one character in logical px. A character the face does
+    /// not cover advances like the `.notdef` box that is drawn for it (see
+    /// [`Self::missing_glyph`]), or like a space when the face has no visible
+    /// `.notdef`, so text never collapses.
     fn char_advance(&mut self, face: u8, ch: char, px: u32) -> f32 {
         let fallback = px as f32 * 0.25;
         let glyph = self.glyph_index(face, ch);
         let advance = if glyph == 0 {
+            if let Some(tofu) = self.missing_glyph(face, px) {
+                return tofu.advance / self.scale;
+            }
             let space = self.glyph_index(face, ' ');
             if space == 0 {
                 fallback
@@ -664,7 +718,11 @@ impl Fonts {
                     continue;
                 }
                 let glyph = self.glyph_index(face, ch);
-                if glyph == 0 {
+                // A character the face does not cover (CJK, Arabic, emoji, … in
+                // a track title) is drawn as the face's `.notdef` box rather
+                // than skipped: an invisible gap made such titles look blank,
+                // with nothing to show that text was there at all.
+                if glyph == 0 && self.missing_glyph(face, px).is_none() {
                     pen += self.char_advance(face, ch, px) + spacing;
                     continue;
                 }
@@ -901,9 +959,17 @@ impl Fonts {
         let mut hi = first.len();
         while lo < hi {
             let mid = lo + (hi - lo).div_ceil(2);
-            let mid = floor_char_boundary(first, mid);
+            let mut mid = floor_char_boundary(first, mid);
             if mid <= lo {
-                break;
+                // The midpoint fell inside the multi-byte character that starts
+                // at `lo`; try the boundary after that character instead of
+                // giving up (which used to drop it and everything after it,
+                // even when they fit).
+                let step = first[lo..].chars().next().map_or(0, char::len_utf8);
+                mid = lo + step;
+                if step == 0 || mid > hi {
+                    break;
+                }
             }
             if self.line_width(&first[..mid], style) <= target {
                 lo = mid;

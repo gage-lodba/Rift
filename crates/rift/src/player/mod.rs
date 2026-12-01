@@ -21,11 +21,14 @@ mod state;
 mod tests;
 
 pub(crate) use events::event_loop;
-pub(crate) use nav::{cycle_repeat, play_next, play_prev, stop, toggle_playback, toggle_shuffle};
+pub(crate) use nav::{
+    cycle_repeat, play_next, play_prev, seek, stop, toggle_playback, toggle_shuffle, transport,
+    SeekTo, TransportIntent,
+};
 pub(crate) use playback::play_index;
 pub(crate) use queue::{
     append_tracks, insert_next, move_in_queue, remove_from_queue, AddOutcome, RemoveOutcome,
 };
 pub(crate) use state::{
-    emit_queue, emit_queue_quiet, load_snapshot, snapshot, PlayerCore, PlayerShared,
+    emit_queue, emit_queue_quiet, load_snapshot, snapshot, PlayerCore, PlayerShared, PrefetchSlot,
 };

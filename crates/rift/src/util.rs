@@ -102,6 +102,52 @@ pub(crate) fn load_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -
     load_json_with_status(path).0
 }
 
+/// Top-level fields of a persisted document that this version of Rift does not
+/// know, kept so a save can write them back.
+///
+/// The formats only ever grow (new fields get serde defaults), which makes an
+/// older build able to read a newer file — and, without this, able to destroy
+/// part of it: every save rewrote the document from the fields it knew, so
+/// running an older build once dropped whatever a newer one had added.
+pub(crate) type UnknownFields = serde_json::Map<String, serde_json::Value>;
+
+/// The top-level fields of the JSON object in `bytes` other than `known`.
+/// Empty when `bytes` is not a JSON object.
+pub(crate) fn unknown_fields(bytes: &[u8], known: &[&str]) -> UnknownFields {
+    match serde_json::from_slice(bytes) {
+        Ok(serde_json::Value::Object(mut root)) => {
+            root.retain(|key, _| !known.contains(&key.as_str()));
+            root
+        }
+        _ => UnknownFields::new(),
+    }
+}
+
+/// Serialize `data` the way the stores always have (pretty JSON), with the
+/// `unknown` top-level fields carried along.
+///
+/// A field `data` itself serializes always wins over an unknown one of the same
+/// name, so a field can never appear twice in the document — which a reload
+/// would reject as corrupt. With nothing to carry the output is exactly what
+/// `serde_json::to_vec_pretty(data)` produces.
+pub(crate) fn to_json_keeping_unknown<T: serde::Serialize>(
+    data: &T,
+    unknown: &UnknownFields,
+) -> Result<Vec<u8>, String> {
+    if unknown.is_empty() {
+        return serde_json::to_vec_pretty(data).map_err(|e| e.to_string());
+    }
+    let serde_json::Value::Object(mut document) =
+        serde_json::to_value(data).map_err(|e| e.to_string())?
+    else {
+        return Err("the document is not a JSON object".to_owned());
+    };
+    for (key, value) in unknown {
+        document.entry(key.clone()).or_insert_with(|| value.clone());
+    }
+    serde_json::to_vec_pretty(&document).map_err(|e| e.to_string())
+}
+
 /// [`load_json`] plus how the file was loaded, so a store can tell "there was
 /// no state" apart from "the state could not be read, and maybe not preserved".
 pub(crate) fn load_json_with_status<T: serde::de::DeserializeOwned + Default>(
@@ -311,14 +357,28 @@ impl<T> LockExt<T> for Mutex<T> {
 /// and a payload identical to the one last written for that path is dropped
 /// rather than written again.
 ///
-/// Known loss: the final snapshot is still in flight when the process exits, so
-/// the last change before a quit may not be persisted. Acceptable for the
-/// playback snapshot (a restored queue is a convenience, not user data) — but
-/// it is a real window, not a guarantee.
+/// Loss window: a job still queued when the process dies is lost. A clean quit
+/// closes that window with [`flush`](Self::flush), which the backend's shutdown
+/// calls — the last queue change before quitting is exactly the one the user
+/// expects to find again. A crash or a kill can still lose the last write,
+/// which is acceptable for a restored queue (a convenience, not user data).
+///
+/// A snapshot that cannot be serialized is skipped, never written as an empty
+/// file: the previous complete snapshot stays on disk.
 #[derive(Clone)]
 pub struct Persister(Sender<Job>);
 
-type Job = (PathBuf, Box<dyn FnOnce() -> Vec<u8> + Send>);
+enum Job {
+    /// Serialize on the writer thread and write the bytes to the path.
+    Write(PathBuf, Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>),
+    /// A barrier: acknowledged once every job queued before it was attempted.
+    Flush(Sender<()>),
+}
+
+/// How long [`Persister::flush`] waits at shutdown. One small JSON write on a
+/// healthy disk takes milliseconds; the ceiling only keeps a wedged disk from
+/// holding the quit up for a file that is best-effort to begin with.
+pub(crate) const PERSIST_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Persister {
     pub fn spawn() -> Self {
@@ -333,8 +393,28 @@ impl Persister {
                 // snapshot is skipped instead of hitting the disk again.
                 let mut last: std::collections::HashMap<PathBuf, Vec<u8>> =
                     std::collections::HashMap::new();
-                while let Ok((path, serialize)) = rx.recv() {
-                    let bytes = serialize();
+                while let Ok(job) = rx.recv() {
+                    let (path, serialize) = match job {
+                        Job::Write(path, serialize) => (path, serialize),
+                        Job::Flush(done) => {
+                            let _ = done.send(());
+                            continue;
+                        }
+                    };
+                    let bytes = match serialize() {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            // Writing nothing keeps the last good file. The old
+                            // fallback wrote the empty default instead, which
+                            // replaced a restorable session with a zero-byte
+                            // file the next launch could not parse.
+                            warn!(
+                                "could not serialize {}: {e}; keeping the previous file",
+                                path.display()
+                            );
+                            continue;
+                        }
+                    };
                     if last.get(&path) == Some(&bytes) {
                         continue;
                     }
@@ -355,16 +435,89 @@ impl Persister {
 
     /// Queue `value` to be written to `path`, serialized on the writer thread.
     /// Returns immediately. A payload equal to the one last written for this
-    /// path is dropped. `what` names the file in log messages.
+    /// path is dropped, and a serializer error skips the write (the previous
+    /// file stays).
+    ///
+    /// # Errors
+    ///
+    /// Fails only when the writer thread is not running.
     pub fn write<T, F>(&self, path: PathBuf, value: T, serialize: F) -> std::io::Result<()>
     where
         T: Send + 'static,
-        F: FnOnce(&T) -> Vec<u8> + Send + 'static,
+        F: FnOnce(&T) -> Result<Vec<u8>, String> + Send + 'static,
     {
         self.0
-            .send((path, Box::new(move || serialize(&value))))
+            .send(Job::Write(path, Box::new(move || serialize(&value))))
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "persister stopped"))
     }
+
+    /// Wait until every write queued before this call has been attempted, or
+    /// `timeout` passes. Returns whether the queue drained in time; `false`
+    /// also when the writer thread is not running (nothing is queued then).
+    pub fn flush(&self, timeout: std::time::Duration) -> bool {
+        let (done_tx, done_rx) = mpsc::channel();
+        if self.0.send(Job::Flush(done_tx)).is_err() {
+            return false;
+        }
+        done_rx.recv_timeout(timeout).is_ok()
+    }
+}
+
+/// How old a leftover temp file must be before [`sweep_stale_temp_files`]
+/// removes it. A live write keeps its temp file for milliseconds, so a minute
+/// rules out deleting one that another running instance is about to publish.
+const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether `name` has the shape [`temp_path_for`] produces:
+/// `.<target>.<pid>-<serial>.tmp`.
+fn is_atomic_write_temp(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix('.')
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+    else {
+        return false;
+    };
+    let Some((target, tag)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    let Some((pid, serial)) = tag.split_once('-') else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    !target.is_empty() && digits(pid) && digits(serial)
+}
+
+/// Remove temp files that an [`atomic_write`] left in `dir` when the process
+/// died between creating one and renaming it. Returns how many were removed.
+///
+/// Every write uses a fresh name (process id + counter), so nothing ever reuses
+/// or cleans up an orphan: without this they accumulate, one per crash, each
+/// the size of the file it was going to replace. Only names of exactly the
+/// temp shape are touched, and only once they are [`STALE_TEMP_AGE`] old as of
+/// `now` (a parameter so the age rule is testable without waiting).
+pub(crate) fn sweep_stale_temp_files(dir: &Path, now: std::time::SystemTime) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(is_atomic_write_temp) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let stale = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= STALE_TEMP_AGE);
+        if metadata.is_file() && stale && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// How long [`DurableWriter::flush`] waits for the queue to drain before giving
@@ -1001,6 +1154,32 @@ fn temp_path_for(path: &Path) -> std::io::Result<PathBuf> {
         name.to_string_lossy(),
         std::process::id()
     )))
+}
+
+/// How often work run under [`until_abandoned`] checks whether it is still
+/// wanted.
+pub(crate) const ABANDON_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Drive `work` to completion unless `abandoned()` becomes true first.
+///
+/// Returns `None` when the work was abandoned: the future is dropped, which
+/// cancels an HTTP transfer in flight and closes any file it was writing. The
+/// check runs every [`ABANDON_POLL`], so work nobody is waiting for any more — a
+/// download the user removed, the fetch for a track that was skipped past —
+/// stops within a quarter second instead of running to the end and being
+/// discarded there.
+pub(crate) async fn until_abandoned<F: std::future::Future>(
+    work: F,
+    abandoned: impl Fn() -> bool,
+) -> Option<F::Output> {
+    let mut work = std::pin::pin!(work);
+    loop {
+        match tokio::time::timeout(ABANDON_POLL, &mut work).await {
+            Ok(output) => return Some(output),
+            Err(_elapsed) if abandoned() => return None,
+            Err(_elapsed) => {}
+        }
+    }
 }
 
 /// Check network connectivity with a lightweight HTTP request. Used to skip
@@ -1793,7 +1972,7 @@ mod tests {
         let persister = Persister::spawn();
 
         persister
-            .write(path.clone(), vec![1u8, 2, 3], |v| v.clone())
+            .write(path.clone(), vec![1u8, 2, 3], |v| Ok(v.clone()))
             .expect("queue write");
         drain(&persister, &dir);
         assert_eq!(std::fs::read(&path).expect("read"), [1, 2, 3]);
@@ -1803,7 +1982,7 @@ mod tests {
         // burst came from the queue snapshot being emitted twice unchanged.)
         std::fs::remove_file(&path).expect("remove");
         persister
-            .write(path.clone(), vec![1u8, 2, 3], |v| v.clone())
+            .write(path.clone(), vec![1u8, 2, 3], |v| Ok(v.clone()))
             .expect("queue duplicate");
         drain(&persister, &dir);
         assert!(
@@ -1813,7 +1992,7 @@ mod tests {
 
         // A changed payload is written, so the dedupe can't wedge the file.
         persister
-            .write(path.clone(), vec![9u8], |v| v.clone())
+            .write(path.clone(), vec![9u8], |v| Ok(v.clone()))
             .expect("queue change");
         drain(&persister, &dir);
         assert_eq!(std::fs::read(&path).expect("read"), [9]);
@@ -1835,7 +2014,7 @@ mod tests {
         persister
             .write(path.clone(), (), move |_| {
                 let _ = ran_tx.send(std::thread::current().id());
-                b"payload".to_vec()
+                Ok(b"payload".to_vec())
             })
             .expect("queue write");
 
@@ -2406,19 +2585,178 @@ mod tests {
 
     /// Block until the persister has finished every job queued so far.
     ///
-    /// Jobs are drained in order on one thread, so a marker job's serialization
-    /// closure running means everything before it is already on disk. The older
+    /// Jobs are drained in order on one thread, so the flush barrier being
+    /// acknowledged means everything before it is already on disk. The older
     /// tests slept and hoped; this cannot race.
-    fn drain(persister: &Persister, dir: &TempDir) {
-        let (tx, rx) = std::sync::mpsc::channel();
+    fn drain(persister: &Persister, _dir: &TempDir) {
+        assert!(
+            persister.flush(std::time::Duration::from_secs(30)),
+            "the persister thread did not drain in time"
+        );
+    }
+
+    /// A snapshot that cannot be serialized must leave the previous file alone.
+    /// The old fallback wrote the serializer's empty default, turning a
+    /// restorable session into a zero-byte file.
+    #[test]
+    fn a_failed_serialization_keeps_the_previous_file() {
+        let dir = TempDir::new("util-persister-serialize-error");
+        let path = dir.join("playback.json");
+        let persister = Persister::spawn();
+
         persister
-            .write(dir.join("drain-marker"), (), move |_| {
-                let _ = tx.send(());
-                Vec::new()
+            .write(path.clone(), (), |()| Ok(b"good".to_vec()))
+            .expect("queue write");
+        persister
+            .write(path.clone(), (), |()| Err("cannot serialize".to_owned()))
+            .expect("queue the failing write");
+        drain(&persister, &dir);
+
+        assert_eq!(
+            std::fs::read(&path).expect("read"),
+            b"good",
+            "the last good snapshot is still there"
+        );
+    }
+
+    /// `flush` is the shutdown barrier: it returns only after the writes queued
+    /// before it have reached the disk, however slow they were.
+    #[test]
+    fn the_persister_flush_waits_for_queued_writes() {
+        let dir = TempDir::new("util-persister-flush");
+        let path = dir.join("playback.json");
+        let persister = Persister::spawn();
+
+        persister
+            .write(path.clone(), (), |()| {
+                // Slow enough that an un-awaited write would still be pending
+                // when `flush` returned.
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                Ok(b"last change before quitting".to_vec())
             })
-            .expect("queue drain marker");
-        rx.recv_timeout(std::time::Duration::from_secs(30))
-            .expect("the persister thread did not drain in time");
+            .expect("queue write");
+
+        assert!(persister.flush(std::time::Duration::from_secs(30)));
+        assert_eq!(
+            std::fs::read(&path).expect("the write landed before flush returned"),
+            b"last change before quitting"
+        );
+
+        // A wait shorter than the job reports that it gave up.
+        persister
+            .write(path, (), |()| {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                Ok(b"slow".to_vec())
+            })
+            .expect("queue write");
+        assert!(!persister.flush(std::time::Duration::from_millis(5)));
+    }
+
+    /// Unknown top-level fields are carried through a save, a field the data
+    /// itself writes always wins, and with nothing to carry the bytes are the
+    /// ones the stores have always written.
+    #[test]
+    fn unknown_top_level_fields_survive_a_rewrite() {
+        #[derive(serde::Serialize)]
+        struct Doc {
+            volume: f32,
+            name: &'static str,
+        }
+        let doc = Doc {
+            volume: 0.5,
+            name: "rift",
+        };
+
+        let plain = to_json_keeping_unknown(&doc, &UnknownFields::new()).expect("serialize");
+        assert_eq!(
+            plain,
+            serde_json::to_vec_pretty(&doc).expect("serialize"),
+            "no unknown fields: byte-identical to the plain serialization"
+        );
+
+        let on_disk = br#"{"volume":0.9,"name":"old","from_the_future":{"a":[1,2]},"flag":true}"#;
+        let unknown = unknown_fields(on_disk, &["volume", "name"]);
+        assert_eq!(
+            unknown.len(),
+            2,
+            "only the fields this version does not know"
+        );
+
+        let rewritten = to_json_keeping_unknown(&doc, &unknown).expect("serialize");
+        let value: serde_json::Value = serde_json::from_slice(&rewritten).expect("valid JSON");
+        assert_eq!(value["from_the_future"]["a"][1], 2);
+        assert_eq!(value["flag"], true);
+        assert_eq!(value["volume"], 0.5, "known fields come from the data");
+
+        // A stale "unknown" entry for a field the data writes cannot produce a
+        // duplicate key (a reload would treat that as a corrupt file).
+        let mut stale = unknown;
+        stale.insert("volume".to_owned(), serde_json::json!(0.1));
+        let rewritten = to_json_keeping_unknown(&doc, &stale).expect("serialize");
+        let text = String::from_utf8(rewritten).expect("utf-8");
+        assert_eq!(text.matches("\"volume\"").count(), 1, "{text}");
+        assert!(text.contains("0.5"));
+
+        // Not an object: nothing to carry.
+        assert!(unknown_fields(b"[1,2,3]", &[]).is_empty());
+        assert!(unknown_fields(b"not json", &[]).is_empty());
+    }
+
+    /// Only orphaned temp files of exactly our shape are swept, and only once
+    /// they are old enough that no live write can still own them.
+    #[test]
+    fn the_stale_temp_sweep_removes_only_old_orphans_of_our_shape() {
+        let dir = TempDir::new("util-temp-sweep");
+        let orphan = dir.join(".library.json.4242-7.tmp");
+        let keep = [
+            dir.join("library.json"),
+            dir.join("notes.tmp"),
+            dir.join(".hidden.tmp"),
+            dir.join(".library.json.4242-x.tmp"),
+            dir.join(".library.json.-7.tmp"),
+        ];
+        std::fs::write(&orphan, b"half a library").expect("seed orphan");
+        for path in &keep {
+            std::fs::write(path, b"x").expect("seed file");
+        }
+        // A directory of the right name is not a temp *file*.
+        let dir_like = dir.join(".playback.json.1-1.tmp");
+        std::fs::create_dir(&dir_like).expect("seed dir");
+
+        let now = std::time::SystemTime::now();
+        assert_eq!(
+            sweep_stale_temp_files(dir.path(), now),
+            0,
+            "a fresh temp file may belong to a write in progress"
+        );
+        assert!(orphan.exists());
+
+        let later = now + STALE_TEMP_AGE + std::time::Duration::from_secs(1);
+        assert_eq!(sweep_stale_temp_files(dir.path(), later), 1);
+        assert!(!orphan.exists(), "the old orphan is gone");
+        for path in &keep {
+            assert!(path.exists(), "{} is not ours to delete", path.display());
+        }
+        assert!(dir_like.exists());
+
+        assert_eq!(
+            sweep_stale_temp_files(&dir.join("missing"), later),
+            0,
+            "a missing directory is not an error"
+        );
+    }
+
+    /// The sweep's pattern is the one `temp_path_for` actually produces.
+    #[test]
+    fn the_sweep_pattern_matches_the_names_atomic_write_uses() {
+        let temp = temp_path_for(Path::new("/data/settings.json")).expect("temp path");
+        let name = temp
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("utf-8 name");
+        assert!(is_atomic_write_temp(name), "{name} must be recognized");
+        assert!(!is_atomic_write_temp("settings.json"));
+        assert!(!is_atomic_write_temp(".settings.json.tmp"));
     }
 
     fn dir_names(dir: &TempDir) -> Vec<String> {

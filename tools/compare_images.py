@@ -11,8 +11,9 @@ Writes three PNGs into DIR (default: artifacts/compare):
 and prints a short report (mean/max channel delta, percent of pixels that
 differ by more than a small threshold). Requires Pillow + numpy.
 
-The reference is `Previews/image.png` (1160x740). Both images are resized to
-1160x740 before comparison if needed, so a HiDPI capture still compares.
+The local gate compares against `tools/reference-old-ui.png` (1160x740). Both
+images are resized to 1160x740 before comparison if needed, so a HiDPI capture
+still compares.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ import os
 import sys
 
 import numpy as np
-from PIL import Image, ImageChops
+from PIL import Image
 
 
 def load_rgb(path: str, size: tuple[int, int]) -> Image.Image:

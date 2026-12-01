@@ -247,7 +247,8 @@ pub struct Downloads {
     failed: Mutex<HashSet<String>>,
     /// Tombstones for ids the user removed while a download was in flight (or
     /// immediately after one completed). A worker that was already running
-    /// `stream::fetch_to_path` cannot be interrupted, so it may still call
+    /// `stream::fetch_to_path` is abandoned within a poll interval (see
+    /// `commands::downloads::until_abandoned`), but until then it may still call
     /// `set_progress`, `finish`, `fail` or `mark_failed` for this id after
     /// `remove` returned: those calls must not resurrect the row or re-publish
     /// the file, and the worker re-checks this set immediately before renaming
@@ -260,6 +261,26 @@ pub struct Downloads {
     claims: Mutex<Claims>,
     /// Serializes `NAMES_FILE` writes off the UI thread; see [`NamesWriter`].
     names_writer: NamesWriter,
+    /// Bounds how many transfers run at once across every batch; see
+    /// [`MAX_CONCURRENT_DOWNLOADS`].
+    transfers: tokio::sync::Semaphore,
+}
+
+/// Most offline transfers in flight at once, across every download batch.
+///
+/// Each "Download" action starts its own sequential batch, so twenty albums
+/// queued one after another used to mean twenty simultaneous transfers: enough
+/// to saturate the link, starve playback, and look like abuse to the server.
+/// Playback fetches are not counted — the track the user wants to hear now must
+/// never wait behind a download queue.
+pub(crate) const MAX_CONCURRENT_DOWNLOADS: usize = 3;
+
+/// Whether `path` is one of this store's own scratch files:
+/// `<stem>.m4a.part` or `<stem>.<token>.m4a.part`.
+fn is_own_part_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.ends_with(".m4a.part"))
 }
 
 /// Map a byte count to the permille fraction the UI contract uses
@@ -278,9 +299,24 @@ pub(crate) fn progress_permille(received: u64, total: u64) -> Option<u16> {
 }
 
 impl Downloads {
+    /// Scan `dir` for offline copies and tidy it: the normal load, as the
+    /// backend performs it outside preview mode. The backend itself goes
+    /// through [`load_as`](Self::load_as); this is the tests' shorthand.
+    #[cfg(test)]
     pub fn load(dir: PathBuf) -> Self {
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            warn!("could not create downloads dir: {e}");
+        Self::load_as(dir, true)
+    }
+
+    /// Scan `dir` for offline copies. With `maintain` false nothing on disk is
+    /// created, deleted or rewritten — what preview mode needs, where the app
+    /// shows placeholder rows on top of the user's real profile and must leave
+    /// that profile exactly as it found it. The scan itself is the same either
+    /// way, so the store reports the same tracks.
+    pub fn load_as(dir: PathBuf, maintain: bool) -> Self {
+        if maintain {
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                warn!("could not create downloads dir: {e}");
+            }
         }
         let mut names = load_names(&dir);
         let mut downloaded = HashSet::new();
@@ -303,8 +339,11 @@ impl Downloads {
                         // path. Clean it up instead.
                         let empty = entry.metadata().is_ok_and(|meta| meta.len() == 0);
                         if empty {
-                            warn!("removing empty offline file {}", path.display());
-                            let _ = std::fs::remove_file(&path);
+                            if maintain {
+                                warn!("removing empty offline file {}", path.display());
+                                let _ = std::fs::remove_file(&path);
+                            }
+                            // Not an offline copy either way.
                             continue;
                         }
                         on_disk_stems.insert(stem.to_owned());
@@ -342,7 +381,11 @@ impl Downloads {
                         }
                     }
                     // A temp file left by a crash mid-download; never valid.
-                    Some("part") => {
+                    // Only this store's own scratch names are removed: any
+                    // other `*.part` in the directory is somebody else's file
+                    // (another program's partial download, a file the user put
+                    // there), and deleting by extension alone would destroy it.
+                    Some("part") if maintain && is_own_part_file(&path) => {
                         let _ = std::fs::remove_file(&path);
                     }
                     _ => {}
@@ -367,7 +410,9 @@ impl Downloads {
                     "ies"
                 }
             );
-            save_names(&dir, &names);
+            if maintain {
+                save_names(&dir, &names);
+            }
         }
         info!(
             "{} tracks available offline at {}",
@@ -386,7 +431,17 @@ impl Downloads {
             canceled: Mutex::new(HashSet::new()),
             claims: Mutex::new(Claims::default()),
             names_writer,
+            transfers: tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS),
         }
+    }
+
+    /// Wait for one of the [`MAX_CONCURRENT_DOWNLOADS`] transfer slots. The slot
+    /// is released when the returned permit is dropped.
+    ///
+    /// `None` only if the semaphore were closed, which never happens; callers
+    /// then simply proceed unthrottled.
+    pub(crate) async fn transfer_permit(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        self.transfers.acquire().await.ok()
     }
 
     pub fn path(&self, id: &str) -> PathBuf {
@@ -598,7 +653,21 @@ impl Downloads {
     /// matches [`state`](Self::state)'s, so a snapshot can never observe the
     /// half-transition. A duplicate claim leaves an active transfer's progress
     /// alone — it is the same download, not a restart.
+    #[cfg(test)]
     pub fn begin(&self, id: &str) -> bool {
+        self.begin_claim(id).is_some()
+    }
+
+    /// [`begin`](Self::begin), returning the new claim's token (`None` when the
+    /// id was already in flight).
+    ///
+    /// The worker must take its token from here, not from a later
+    /// [`claim_token`](Self::claim_token) call: between two separate lock
+    /// acquisitions a concurrent `remove` + `begin` can replace the claim, and
+    /// the worker would then adopt *another* attempt's token — two workers
+    /// sharing one token and one `.part` path, which is exactly what the tokens
+    /// exist to prevent.
+    pub fn begin_claim(&self, id: &str) -> Option<u64> {
         let mut downloading = self.downloading.lock_safe();
         let claimed = downloading.insert(id.to_string());
         if claimed {
@@ -606,16 +675,17 @@ impl Downloads {
         }
         self.failed.lock_safe().remove(id);
         self.canceled.lock_safe().remove(id);
-        if claimed {
-            // A fresh token invalidates every worker from an earlier attempt of
-            // this id, even though the tombstone above was just cleared for the
-            // retry. `remove` dropped the old token; this is the new authority.
-            let mut claims = self.claims.lock_safe();
-            let token = claims.next.saturating_add(1);
-            claims.next = token;
-            claims.current.insert(id.to_string(), token);
+        if !claimed {
+            return None;
         }
-        claimed
+        // A fresh token invalidates every worker from an earlier attempt of
+        // this id, even though the tombstone above was just cleared for the
+        // retry. `remove` dropped the old token; this is the new authority.
+        let mut claims = self.claims.lock_safe();
+        let token = claims.next.saturating_add(1);
+        claims.next = token;
+        claims.current.insert(id.to_string(), token);
+        Some(token)
     }
 
     /// The token of the attempt currently allowed to mutate `id`.
@@ -624,6 +694,7 @@ impl Downloads {
     /// [`begin`](Self::begin); every progress/finish/fail/publish check compares
     /// it so a worker abandoned by `remove` becomes a no-op even when a retry
     /// has already cleared the tombstone and claimed a new token.
+    #[cfg(test)]
     pub fn claim_token(&self, id: &str) -> Option<u64> {
         self.claims.lock_safe().current.get(id).copied()
     }
@@ -697,6 +768,7 @@ impl Downloads {
     /// Give up on a track after repeated failures: drop any in-flight claim and
     /// record it as failed so the UI can offer a manual retry. Ignored for a
     /// canceled id, for the same reason as [`fail`](Self::fail).
+    #[cfg(test)]
     pub fn mark_failed(&self, id: &str) {
         if let Some(token) = self.claim_token(id) {
             self.mark_failed_attempt(id, token);
@@ -854,6 +926,78 @@ impl Downloads {
 mod tests {
     use super::*;
     use crate::util::testing::TempDir;
+
+    /// A read-only load (preview mode) reports the same offline tracks and
+    /// changes nothing on disk: no directory is created, no leftover is cleaned
+    /// up, the name index is not rewritten.
+    #[test]
+    fn a_read_only_load_leaves_the_directory_exactly_as_it_found_it() {
+        let dir = TempDir::new("read-only-load");
+        let part = dir.path().join("abc.7.m4a.part");
+        let empty = dir.path().join("empty.m4a");
+        let real = dir.path().join("real.m4a");
+        let names = dir.path().join(NAMES_FILE);
+        std::fs::write(&part, b"partial").expect("seed part");
+        std::fs::write(&empty, b"").expect("seed empty");
+        std::fs::write(&real, b"audio").expect("seed audio");
+        // A stale entry: the normal load would prune it and rewrite the file.
+        let stale_index = br#"{"gone":"gone"}"#;
+        std::fs::write(&names, stale_index).expect("seed names");
+
+        let downloads = Downloads::load_as(dir.path().to_path_buf(), false);
+        assert!(
+            downloads.is_downloaded("real"),
+            "the scan still finds the copy"
+        );
+        assert!(
+            !downloads.is_downloaded("empty"),
+            "an empty file is no copy"
+        );
+        assert!(part.exists(), "the scratch file is left alone");
+        assert!(empty.exists(), "the empty file is left alone");
+        assert_eq!(
+            std::fs::read(&names).expect("read names"),
+            stale_index,
+            "the index is not rewritten"
+        );
+
+        let missing = dir.path().join("not-created");
+        let _ = Downloads::load_as(missing.clone(), false);
+        assert!(!missing.exists(), "no directory is created");
+
+        // The normal load does tidy the same directory.
+        let _ = Downloads::load(dir.path().to_path_buf());
+        assert!(!part.exists());
+        assert!(!empty.exists());
+    }
+
+    /// Startup cleanup removes this store's own scratch files and nothing else
+    /// that merely ends in `.part`.
+    #[test]
+    fn load_removes_only_its_own_part_files() {
+        let dir = TempDir::new("own-parts");
+        let own = dir.path().join("abc.m4a.part");
+        let own_tokened = dir.path().join("abc.17.m4a.part");
+        let foreign = dir.path().join("holiday-video.mkv.part");
+        let bare = dir.path().join("notes.part");
+        for path in [&own, &own_tokened, &foreign, &bare] {
+            std::fs::write(path, b"bytes").expect("seed file");
+        }
+        let _downloads = Downloads::load(dir.path().to_path_buf());
+        assert!(!own.exists(), "the untokened scratch file is cleaned up");
+        assert!(
+            !own_tokened.exists(),
+            "the per-attempt scratch file is cleaned up"
+        );
+        assert!(
+            foreign.exists(),
+            "another program's partial file is not ours"
+        );
+        assert!(
+            bare.exists(),
+            "a file that only shares the extension is kept"
+        );
+    }
 
     /// `dir` must outlive the store: the guard deletes the directory on drop, so
     /// the test owns it and the helper only borrows it. Every test therefore

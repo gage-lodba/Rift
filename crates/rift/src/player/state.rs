@@ -51,6 +51,13 @@ pub struct PlayerCore {
     /// end-of-track — so the (possibly random, under shuffle) pick isn't drawn
     /// twice.
     pub pending_next: Option<usize>,
+    /// Whether the pinned pick was *appended* to the shuffle history by the
+    /// draw that reserved it (a track not yet played this cycle) rather than
+    /// being an older entry the cursor stepped forward onto. Meaningful only
+    /// while `pending_next` is set by `nav::reserve_next`;
+    /// `nav::release_pending_pick` reads it to undo exactly what the
+    /// reservation did when the pin is dropped without playing.
+    pub pending_next_appended: bool,
     /// Bumped by every seek. A crossfade commit that sees a newer value knows a
     /// seek landed while the audio thread was decoding the target, so the bar
     /// must show the seek target rather than being reset to zero.
@@ -80,9 +87,43 @@ impl Default for PlayerCore {
             crossfade: 0.0,
             crossfade_armed_for: None,
             pending_next: None,
+            pending_next_appended: false,
             seek_epoch: 0,
             seek_target: 0.0,
         }
+    }
+}
+
+/// A track a crossfade prefetch downloaded in full but could not hand to the
+/// audio thread — playback was paused, or the position had left the overlap
+/// window — kept for the hard cut that follows.
+///
+/// One slot, because there is only ever one "next" track. Without it the bytes
+/// were dropped and the same track was downloaded again a few seconds later,
+/// at the very moment the listener is waiting for it to start.
+#[derive(Default)]
+pub struct PrefetchSlot(Option<(String, Vec<u8>, f64)>);
+
+impl PrefetchSlot {
+    /// Keep `data` for the next start of `track_id`, replacing whatever was
+    /// kept before.
+    pub(crate) fn keep(&mut self, track_id: &str, data: Vec<u8>, duration: f64) {
+        self.0 = Some((track_id.to_owned(), data, duration));
+    }
+
+    /// The bytes and length kept for `track_id`, if that is the track that was
+    /// kept. The slot is emptied either way: a start of some *other* track
+    /// means the kept one is not what plays next, and holding a whole track in
+    /// memory for a "next" that is no longer coming is the one thing this must
+    /// not do.
+    pub(crate) fn take_for(&mut self, track_id: &str) -> Option<(Vec<u8>, f64)> {
+        let (kept_id, data, duration) = self.0.take()?;
+        (kept_id == track_id).then_some((data, duration))
+    }
+
+    /// Drop whatever is kept (playback stopped: nothing is "next").
+    pub(crate) fn clear(&mut self) {
+        self.0 = None;
     }
 }
 
@@ -110,6 +151,10 @@ pub struct PlayerShared {
     /// after credit enrichment). Comparing against this makes the repeats free
     /// instead of a fresh write burst.
     pub last_session: Mutex<Option<QueueSnapshot>>,
+    /// The next track's bytes, when a crossfade prefetch finished but could not
+    /// be used; see [`PrefetchSlot`]. Never locked while `core` is wanted
+    /// afterwards: it is taken on its own, or as the last thing under `core`.
+    pub prefetched: Mutex<PrefetchSlot>,
 }
 
 pub fn snapshot(core: &PlayerCore) -> QueueSnapshot {
@@ -155,17 +200,27 @@ fn emit_queue_impl(backend: &BackendInner, shared: &PlayerShared, invalidate_cro
     if invalidate_crossfade {
         shared.crossfade_epoch.fetch_add(1, Ordering::SeqCst);
     }
+    // `last_session` doubles as the ordering lock for this broadcast: it is
+    // taken *before* the snapshot and held until the snapshot has been queued
+    // for persistence and emitted. Snapshotting under the core lock alone and
+    // emitting after releasing it let two threads interleave — A snapshots,
+    // B (a queue move on the UI thread) snapshots and emits, A then persists
+    // and emits its older snapshot last — leaving the UI and `playback.json` on
+    // the pre-move order until the next queue event, with index-based commands
+    // hitting the wrong rows in between. Both the persister hand-off and the
+    // event send are non-blocking, and nothing takes these two locks in the
+    // other order (callers never hold the core lock here: this function takes
+    // it itself).
+    let mut last_session = shared.last_session.lock_safe();
     let snap = {
         let core = shared.core.lock_safe();
         snapshot(&core)
     };
-    if !crate::settings::preview_mode()
-        && session_changed(&mut shared.last_session.lock_safe(), &snap)
-    {
+    if !crate::settings::preview_mode() && session_changed(&mut last_session, &snap) {
         if let Err(e) = shared
             .persist
             .write(shared.playback_path.clone(), snap.clone(), |s| {
-                serde_json::to_vec(s).unwrap_or_default()
+                serde_json::to_vec(s).map_err(|e| e.to_string())
             })
         {
             warn!("could not queue the playback snapshot: {e}");

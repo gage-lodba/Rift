@@ -216,11 +216,14 @@ impl Ui {
                 matches!(self.last_click, Some((last_id, t)) if last_id == id && self.time() - t < 0.35)
             };
             let shift_down = self.input().modifiers.shift;
+            // Shift+click extends from the existing anchor, or from where the
+            // caret was when there is no selection yet.
+            let extend_from = st.anchor.unwrap_or(st.cursor);
             st.cursor = idx;
             st.anchor = if double {
                 Some(word_start(text, idx))
             } else if shift_down {
-                st.anchor
+                Some(extend_from)
             } else {
                 None
             };
@@ -228,7 +231,11 @@ impl Ui {
             if double {
                 st.cursor = word_end(text, idx);
             }
-        } else if response.active && self.input().mouse_left_down {
+        } else if response.active && response.dragged && self.input().mouse_left_down {
+            // Only an actual drag (past the framework's movement threshold)
+            // moves the caret. A button merely held after the press must leave
+            // the press frame's result alone, or a double-click's word
+            // selection would be cut back to the click point one frame later.
             let x = self.input().mouse_pos.0 - content.x + st.scroll_x;
             let idx = self.caret_from_x(text, &style.text, x);
             if st.anchor.is_none() {

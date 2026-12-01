@@ -661,6 +661,10 @@ app only for the main element (a single scroll container: switching views keeps
 the scroll offset — actually the old `<main>` element persists across view
 changes, so it keeps its `scrollTop`; the native port can keep one scroll
 offset for main and reset it on view change if simpler — note as discrepancy).
+**Native behaviour:** Home has its own scroll container; every other view
+shares one (`pages::main_scroll_id`), which `App::navigate` resets to the top
+when the view changes and when a new search is submitted. Re-selecting the view
+already shown keeps its position.
 
 Common building blocks:
 
@@ -885,7 +889,8 @@ Rows, in order:
 2. **Crossfade** — desc: "Overlap the end of each track with the start of the
    next for a smooth transition." Right: toggle. When on: below the desc
    `.crossfade-control` (margin-top 10, flex gap 10): slider 160×4 (min 1,
-   max 12, step 1; default when toggled on = 6 s) + value label 13 dim
+   max 12, step 1; toggled on = the last non-zero length this session,
+   `State::crossfade_memory`, 6 s when there is none) + value label 13 dim
    tabular-nums min-width 28 (`"6s"`). Turning off emits crossfade = 0.
 3. **Updates** — desc: "Check GitHub for a newer version of Rift on launch and
    notify you."
@@ -950,7 +955,7 @@ settings screen has nothing to configure or probe for playback.
 | hover | track row | bg raised; reveal kebab + download slot button |
 | click | heart | toggle like (stops row click) |
 | click | kebab | open track menu (stops row click) |
-| right-click | track row | open track menu |
+| right-click | track row | open track menu at the pointer (the kebab opens it under itself) |
 | click | album/artist link in row | navigate (stops row click) |
 | click | play pill | play collection / toggle pause if current |
 | click | download head-btn | download collection / remove downloads |

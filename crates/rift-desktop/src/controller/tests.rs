@@ -895,6 +895,39 @@ fn a_yt_playlist_import_navigates_and_toasts_like_the_old_ui() {
     );
 }
 
+/// Coming back online gives a cover that failed while offline one more fetch.
+#[test]
+fn a_cover_that_failed_offline_is_fetched_again_after_reconnecting() {
+    let mut h = Harness::new();
+    h.emit(TaskResult::Online(false));
+    h.controller.request_cover("https://img/offline".into());
+    h.take_calls();
+    h.emit(TaskResult::Cover {
+        url: "https://img/offline".into(),
+        result: Err("image fetch failed: offline".into()),
+    });
+    let _ = h.poll();
+    let fetches = |h: &Harness| {
+        h.take_calls()
+            .into_iter()
+            .filter(|call| matches!(call, Call::FetchCover(_)))
+            .count()
+    };
+    h.controller.request_cover("https://img/offline".into());
+    assert_eq!(fetches(&h), 0, "still offline: not refetched");
+    let _ = h.poll();
+
+    h.emit(TaskResult::Online(true));
+    let _ = h.poll();
+    h.take_calls();
+    h.controller.request_cover("https://img/offline".into());
+    assert_eq!(
+        fetches(&h),
+        1,
+        "back online: the failed cover is fetched again"
+    );
+}
+
 #[test]
 fn reachability_changes_emit_online_only_on_transitions() {
     let mut h = Harness::new();
@@ -965,6 +998,34 @@ fn the_reachability_probe_runs_on_the_interval_and_reports_transitions() {
     // Not due again inside the interval.
     assert!(h.poll().is_empty());
     assert!(h.take_calls().is_empty(), "no probe storm");
+}
+
+/// A probe whose answer never arrives must not block reachability probing for
+/// the rest of the session.
+#[test]
+fn an_unanswered_probe_is_written_off_after_a_deadline() {
+    use super::{probe_due, ONLINE_PROBE_INTERVAL, ONLINE_PROBE_LOST_AFTER};
+    // Nothing sent yet.
+    assert!(probe_due(false, None));
+    // Answered probes repeat on the interval.
+    assert!(!probe_due(false, Some(ONLINE_PROBE_INTERVAL / 2)));
+    assert!(probe_due(false, Some(ONLINE_PROBE_INTERVAL)));
+    // An unanswered probe blocks a new one until it is clearly lost.
+    assert!(!probe_due(true, Some(ONLINE_PROBE_INTERVAL)));
+    assert!(!probe_due(true, Some(ONLINE_PROBE_LOST_AFTER / 2)));
+    assert!(probe_due(true, Some(ONLINE_PROBE_LOST_AFTER)));
+
+    // Through the controller: an in-flight probe old enough to be lost is
+    // replaced by a fresh one.
+    let mut h = Harness::new();
+    h.controller.probe_in_flight = true;
+    h.controller.last_probe = std::time::Instant::now().checked_sub(ONLINE_PROBE_LOST_AFTER);
+    if h.controller.last_probe.is_some() {
+        h.take_calls();
+        let _ = h.poll();
+        assert_eq!(h.take_calls(), vec![Call::CheckOnline]);
+        assert!(h.controller.probe_in_flight, "the fresh probe is in flight");
+    }
 }
 
 #[test]

@@ -92,9 +92,16 @@ pub fn panel(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, area: Re
     let mut drag_cancelled = false;
     if let Some(from) = DRAG_FROM.with(|from| from.get()) {
         let stale = track_count == 0 || from >= track_count;
+        // The button is up on a frame that is not its release frame: the
+        // release happened while the panel was not drawn (the view changed or
+        // the queue emptied mid-drag), so the retained index is stale. It is
+        // dropped quietly — there is no release in this frame to swallow.
+        let missed_release = !ui.input().mouse_left_down && !ui.input().mouse_left_released;
         if ui.input().focus_lost || stale {
             DRAG_FROM.with(|from| from.set(None));
             drag_cancelled = true;
+        } else if missed_release {
+            DRAG_FROM.with(|from| from.set(None));
         }
     }
 
@@ -170,12 +177,7 @@ pub fn panel(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, area: Re
         area.w,
         (area.bottom() - header.bottom()).max(0.0),
     );
-    // Move the queue out of `State` for the frame: the row painters need
-    // `&mut State` for cover requests, so borrowing `state.queue.tracks`
-    // directly would conflict — and cloning the whole (possibly long) queue on
-    // every frame would allocate on the hot path. It goes back before the drag
-    // handling below (which only needs the count).
-    let tracks = std::mem::take(&mut state.queue.tracks);
+    let tracks = &state.queue.tracks;
     let current = state.queue.current;
     let count = track_count;
     let content_h = count as f32 * ROW_H + LIST_PAD_BOTTOM;
@@ -263,7 +265,6 @@ pub fn panel(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, area: Re
             // sidebar playlist list.
         }
     });
-    state.queue.tracks = tracks;
 
     // ---- drag-reorder ----
     let dragging = if drag_cancelled {
@@ -271,14 +272,16 @@ pub fn panel(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, area: Re
     } else {
         DRAG_FROM.with(|from| from.get())
     };
+    let mut moved = false;
     if let Some(from) = dragging {
         let mouse_y = ui.input().mouse_pos.1;
-        let target = (((mouse_y - scroll.content_rect.y) / ROW_H).round() as isize)
-            .clamp(0, count.saturating_sub(1) as isize) as usize;
+        // The pointer names a *gap* between rows (0 = above the first row,
+        // `count` = below the last), which is also where the indicator is drawn.
+        let gap = drop_gap(mouse_y - scroll.content_rect.y, count);
         if ui.input().mouse_left_down {
             ui.set_cursor(crate::ui::CursorShape::Grabbing);
             // Insertion indicator.
-            let y = scroll.content_rect.y + target as f32 * ROW_H;
+            let y = scroll.content_rect.y + gap as f32 * ROW_H;
             ui.hline(
                 list.x + LIST_PAD_X,
                 y,
@@ -288,8 +291,9 @@ pub fn panel(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, area: Re
             );
         }
         if ui.input().mouse_left_released {
-            if target != from {
-                actions.push(Action::QueueMove { from, to: target });
+            if let Some(to) = move_target(from, gap) {
+                actions.push(Action::QueueMove { from, to });
+                moved = true;
             }
             DRAG_FROM.with(|drag| drag.set(None));
         }
@@ -304,8 +308,34 @@ pub fn panel(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, area: Re
     if let Some(i) = removed_row {
         actions.push(Action::QueueRemove(i));
     } else if let Some(i) = clicked_row {
-        actions.push(Action::QueueJump(i));
+        // A release that reordered the queue is a drop, not a click: jumping to
+        // the pressed row's (now stale) index would start a different track.
+        if !moved {
+            actions.push(Action::QueueJump(i));
+        }
     }
+}
+
+/// The gap a drop at `offset_y` (pointer y relative to the list content) names:
+/// `0` is above the first row and `count` below the last. The indicator line is
+/// drawn at this gap.
+fn drop_gap(offset_y: f32, count: usize) -> usize {
+    if !offset_y.is_finite() {
+        return 0;
+    }
+    ((offset_y / ROW_H).round().max(0.0) as usize).min(count)
+}
+
+/// The backend index for moving row `from` into `gap`, or `None` when the drop
+/// leaves the row where it is.
+///
+/// `QueueMove::to` is the row's *final* index (the backend removes the row and
+/// re-inserts it at `to`), so a gap below the dragged row is one less once the
+/// row itself has been taken out. The two gaps touching the dragged row
+/// (`from` and `from + 1`) are both "in place".
+fn move_target(from: usize, gap: usize) -> Option<usize> {
+    let to = if gap > from { gap - 1 } else { gap };
+    (to != from).then_some(to)
 }
 
 #[cfg(test)]
@@ -433,13 +463,99 @@ mod tests {
         sim.press(from, &mut draw);
         sim.move_to(over, &mut draw); // held: starts the drag
         let actions = sim.release(over, &mut draw);
+        // The row centre rounds to the gap below row 2, where the indicator is
+        // drawn; with row 0 taken out that is final index 2: [B, C, A, D, ..].
         assert!(
             actions
                 .iter()
-                .any(|a| matches!(a, Action::QueueMove { from: 0, to: 3 })),
-            "drag 0 -> row 2 (insertion after it = 3): {actions:?}"
+                .any(|a| matches!(a, Action::QueueMove { from: 0, to: 2 })),
+            "drag 0 -> below row 2 lands at index 2: {actions:?}"
+        );
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::QueueJump(_))),
+            "a drop is not also a click: {actions:?}"
         );
     }
+
+    #[test]
+    fn a_drop_names_the_final_index_not_the_gap() {
+        // Gaps touching the dragged row leave it in place.
+        assert_eq!(move_target(1, 1), None);
+        assert_eq!(move_target(1, 2), None);
+        // Upward: the gap is the final index.
+        assert_eq!(move_target(3, 0), Some(0));
+        assert_eq!(move_target(3, 2), Some(2));
+        // Downward: the dragged row's own removal shifts the gap up by one.
+        assert_eq!(move_target(0, 2), Some(1));
+        assert_eq!(move_target(0, 4), Some(3));
+        // The gap below the last row is reachable and clamps at `count`.
+        assert_eq!(drop_gap(ROW_H * 10.0, 4), 4);
+        assert_eq!(drop_gap(-50.0, 4), 0);
+        assert_eq!(drop_gap(f32::NAN, 4), 0);
+        assert_eq!(drop_gap(ROW_H * 1.4, 4), 1);
+        assert_eq!(drop_gap(ROW_H * 1.6, 4), 2);
+    }
+
+    /// A press in the lower half of a row that wobbles and releases on the same
+    /// row is a click on that row: it must not reorder the queue.
+    #[test]
+    fn a_shaky_click_in_the_lower_half_of_a_row_does_not_reorder() {
+        let _guard = lock();
+        let mut state = crate::preview::preview_state();
+        state.queue = crate::preview::preview_queue();
+        let area = queue_area();
+        let mut sim = Sim::new();
+        let mut draw = |ui: &mut Ui, actions: &mut Vec<Action>| {
+            panel(ui, &mut state, actions, area);
+        };
+        let center = queue_row_center(1);
+        let press = (center.0, center.1 + ROW_H * 0.3);
+        let wobble = (press.0 + 4.0, press.1 + 3.0);
+        sim.press(press, &mut draw);
+        sim.move_to(wobble, &mut draw);
+        let actions = sim.release(wobble, &mut draw);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::QueueMove { .. })),
+            "no reorder for an in-place release: {actions:?}"
+        );
+    }
+    /// A drag whose release happened while the panel was not drawn must not
+    /// survive: the next ordinary click would otherwise commit a move from the
+    /// old row.
+    #[test]
+    fn a_drag_whose_release_was_missed_does_not_move_on_the_next_click() {
+        let _guard = lock();
+        let mut state = crate::preview::preview_state();
+        state.queue = crate::preview::preview_queue();
+        let area = queue_area();
+        let mut sim = Sim::new();
+        let visible = std::cell::Cell::new(true);
+        let mut draw = |ui: &mut Ui, actions: &mut Vec<Action>| {
+            if visible.get() {
+                panel(ui, &mut state, actions, area);
+            }
+        };
+        sim.press(queue_row_center(0), &mut draw);
+        sim.move_to(queue_row_center(2), &mut draw); // drag retained
+        visible.set(false);
+        sim.release(queue_row_center(2), &mut draw); // panel hidden: release missed
+        visible.set(true);
+        sim.step(&mut draw); // button up, not a release frame: latch dropped
+        let actions = sim.click(queue_row_center(3), &mut draw);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::QueueMove { .. })),
+            "a stale drag must not commit on a later click: {actions:?}"
+        );
+        assert!(
+            actions.iter().any(|a| matches!(a, Action::QueueJump(3))),
+            "the later click is an ordinary click: {actions:?}"
+        );
+    }
+
     #[test]
     fn row_and_cover_sizes_match_the_css() {
         let _guard = lock();

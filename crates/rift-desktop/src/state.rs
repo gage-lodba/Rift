@@ -10,7 +10,7 @@
 //! turns [`Action`]s into backend commands and backend events back into state
 //! updates.
 
-use std::collections::hash_map::Entry;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
@@ -33,13 +33,6 @@ pub enum View {
     /// All songs by an artist; the inner value is the artist ID.
     ArtistSongs(String),
     Album(String),
-}
-
-impl View {
-    /// Where the sidebar highlight should point while this view is active.
-    pub fn nav_view(&self) -> View {
-        self.clone()
-    }
 }
 
 /// Search result tabs.
@@ -83,18 +76,25 @@ pub struct CoverEntry {
     pub requested: bool,
     /// The URL failed to load; render the fallback tile and stop retrying.
     pub failed: bool,
+    /// [`CoverCache::frame_serial`] of the last frame that asked for this
+    /// cover. The texture trimmer evicts the least recently shown covers first.
+    pub last_used: u64,
 }
+
+/// Crossfade length the Settings switch turns on when no other length is
+/// remembered (the old UI's fixed value).
+pub const DEFAULT_CROSSFADE_SECS: f32 = 6.0;
 
 /// Upper bound on cached cover *textures*.
 ///
 /// A 256 px RGBA8 cover is 256 KiB of VRAM, and a long browsing session can
 /// visit thousands of distinct URLs (every album/artist card and every track
-/// row has one). `app.rs` therefore evicts the oldest decoded covers once this
-/// many are cached; a later frame that still shows an evicted cover simply
-/// re-requests it.
+/// row has one). `app.rs` therefore evicts the least recently shown decoded
+/// covers once this many are cached; a later frame that shows an evicted cover
+/// again simply re-requests it.
 pub const MAX_CACHED_COVERS: usize = 256;
 
-/// Upper bound on [`State::covers`] entries, including the failed/in-flight
+/// Upper bound on [`CoverCache`] entries, including the failed/in-flight
 /// URLs that own no texture.
 ///
 /// [`MAX_CACHED_COVERS`] bounds the GPU memory, but only entries with a texture
@@ -102,6 +102,214 @@ pub const MAX_CACHED_COVERS: usize = 256;
 /// that never decode (and every distinct failure is remembered so it is not
 /// retried every frame), so this second, larger cap bounds the map itself.
 pub const MAX_CACHED_COVER_ENTRIES: usize = MAX_CACHED_COVERS * 2;
+
+/// The cover-art cache: which URLs the screens want, which are decoded, and
+/// which the controller still has to fetch.
+///
+/// It lives in [`State`] behind a `RefCell` ([`State::covers`]) because it is
+/// the one thing drawing *writes* while it reads everything else: a screen
+/// asking for a cover records the request and stamps the entry. With the cache
+/// as a plain field, every drawing function needed `&mut State`, and a view
+/// could not iterate a list owned by the state while calling them — so the
+/// views moved their lists out of the state for the frame and put them back
+/// afterwards, and any helper called in between saw a hollowed-out model (the
+/// pinned-download check inside a playlist was the one that bit). Requests are
+/// short, non-reentrant borrows; nothing holds a borrow across a call back into
+/// the screens.
+///
+/// Bounded twice. `app.rs` evicts the least recently shown decoded textures
+/// once [`MAX_CACHED_COVERS`] is reached (each 256 px RGBA8 cover is 256 KiB of
+/// VRAM), and [`CoverCache::request`] evicts failed/in-flight entries once the
+/// map exceeds [`MAX_CACHED_COVER_ENTRIES`], so URLs that never decode
+/// (offline/failed fetches) cannot accumulate for the session. Entry-cap
+/// eviction never picks an entry that owns a live texture; the texture trimmer
+/// removes those entries together with their texture.
+#[derive(Clone, Debug, Default)]
+pub struct CoverCache {
+    entries: HashMap<String, CoverEntry>,
+    /// Insertion order of the entry keys, oldest first.
+    ///
+    /// Drives the eviction of never-decoded entries and is kept in sync by
+    /// [`CoverCache::remove`]. Entries that own a texture are rotated to the
+    /// back, never dropped, so the order stays usable while the texture
+    /// trimmer catches up.
+    order: VecDeque<String>,
+    /// URLs the controller should fetch (deduplicated; drained each tick).
+    requests: Vec<String>,
+    /// Counts frames (advanced by `App::frame`). Stamped onto every cover a
+    /// frame asks for, so the cache knows which covers are on screen now and
+    /// which have not been shown for a while.
+    frame_serial: u64,
+}
+
+impl CoverCache {
+    /// Number of cached entries (decoded, in flight and failed).
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the cache holds no entry at all.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Whether `url` has an entry.
+    pub fn contains_key(&self, url: &str) -> bool {
+        self.entries.contains_key(url)
+    }
+
+    /// The entry for `url`, if any.
+    pub fn get(&self, url: &str) -> Option<&CoverEntry> {
+        self.entries.get(url)
+    }
+
+    /// The entry for `url`, mutably (the app fills in textures and failures).
+    pub fn get_mut(&mut self, url: &str) -> Option<&mut CoverEntry> {
+        self.entries.get_mut(url)
+    }
+
+    /// Every `(url, entry)` pair, in no particular order.
+    pub fn iter(&self) -> impl Iterator<Item = (&String, &CoverEntry)> {
+        self.entries.iter()
+    }
+
+    /// Every entry, mutably.
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut CoverEntry> {
+        self.entries.values_mut()
+    }
+
+    /// The frame counter stamped onto requested covers.
+    pub fn frame_serial(&self) -> u64 {
+        self.frame_serial
+    }
+
+    /// Start a new frame: covers requested from here on count as shown in it.
+    pub fn begin_frame(&mut self) {
+        self.frame_serial = self.frame_serial.wrapping_add(1);
+    }
+
+    /// URLs waiting to be handed to the controller.
+    pub fn requests(&self) -> &[String] {
+        &self.requests
+    }
+
+    /// Take the URLs the controller should fetch now.
+    pub fn take_requests(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.requests)
+    }
+
+    /// Mark a cover URL as needed; the controller fetches it if it has not been
+    /// requested yet. Returns the texture if already available.
+    ///
+    /// Inserting a new URL can evict the oldest never-decoded entry once the
+    /// map exceeds [`MAX_CACHED_COVER_ENTRIES`] (see [`Self::remove`]).
+    pub fn request(&mut self, url: &str) -> Option<TextureId> {
+        // The cache key is the trimmed URL, exactly what the controller fetches
+        // and replies under (`Controller::request_cover` trims too). Keying by
+        // the raw string made a URL with stray whitespace miss its own reply:
+        // the cover was dropped as "unknown" and the entry stayed `requested`
+        // with no image for the rest of the session.
+        let url = url.trim();
+        if url.is_empty() {
+            return None;
+        }
+        // Looked up by `&str` first: this runs for every visible cover on
+        // every frame, and the entry API would allocate the key each time just
+        // to find an entry that is almost always already there.
+        if !self.entries.contains_key(url) {
+            self.entries.insert(url.to_string(), CoverEntry::default());
+            self.order.push_back(url.to_string());
+            self.evict_untextured();
+        }
+        let serial = self.frame_serial;
+        let entry = self.entries.get_mut(url)?;
+        entry.last_used = serial;
+        if let Some(id) = entry.texture {
+            return Some(id);
+        }
+        if !entry.requested && !entry.failed {
+            entry.requested = true;
+            self.requests.push(url.to_string());
+        }
+        None
+    }
+
+    /// Remove a cover entry and its insertion-order slot.
+    ///
+    /// Used by `app.rs` when it releases an evicted texture (the caller drops
+    /// the GPU image) and by the failed/in-flight eviction fallback.
+    pub fn remove(&mut self, url: &str) {
+        let _ = self.entries.remove(url);
+        self.order.retain(|ordered| ordered != url);
+    }
+
+    /// Evict never-decoded covers — failed or still in flight — oldest first,
+    /// until the cache is back within [`MAX_CACHED_COVER_ENTRIES`].
+    ///
+    /// Entries that own a texture are never removed here: dropping one would
+    /// orphan its GPU image. Those are `app.rs`'s responsibility (it removes the
+    /// texture and the entry together via [`Self::remove`]); this cap only
+    /// stops URLs that never decode from accumulating all session.
+    fn evict_untextured(&mut self) {
+        if self.entries.len() <= MAX_CACHED_COVER_ENTRIES {
+            return;
+        }
+        // At most one pass over the insertion order: textured entries are
+        // rotated to the back, everything else is a candidate.
+        let passes = self.order.len();
+        for _ in 0..=passes {
+            if self.entries.len() <= MAX_CACHED_COVER_ENTRIES {
+                break;
+            }
+            let Some(url) = self.order.pop_front() else {
+                break;
+            };
+            let owns_texture = self
+                .entries
+                .get(&url)
+                .is_some_and(|entry| entry.texture.is_some());
+            if owns_texture {
+                self.order.push_back(url);
+            } else {
+                let _ = self.entries.remove(&url);
+            }
+        }
+        // Defensive fallback for entries that are absent from `order`: keep
+        // the map bounded anyway, preferring failed entries over in-flight ones
+        // and still never touching a textured entry.
+        if self.entries.len() > MAX_CACHED_COVER_ENTRIES {
+            let excess = self.entries.len() - MAX_CACHED_COVER_ENTRIES;
+            let mut victims: Vec<String> = self
+                .entries
+                .iter()
+                .filter(|(_, entry)| entry.texture.is_none() && entry.failed)
+                .map(|(url, _)| url.clone())
+                .take(excess)
+                .collect();
+            let remaining = excess - victims.len();
+            victims.extend(
+                self.entries
+                    .iter()
+                    .filter(|(_, entry)| entry.texture.is_none() && !entry.failed)
+                    .map(|(url, _)| url.clone())
+                    .take(remaining),
+            );
+            for url in victims {
+                self.remove(&url);
+            }
+        }
+    }
+}
+
+impl std::ops::Index<&str> for CoverCache {
+    type Output = CoverEntry;
+
+    /// The entry for `url`. Panics when there is none (test convenience, like
+    /// indexing the map it wraps).
+    fn index(&self, url: &str) -> &CoverEntry {
+        &self.entries[url]
+    }
+}
 
 /// A short-lived toast. `shown_at` is `Ui` time (seconds) when it appeared, so
 /// `app.rs` can expire it after [`Toast::LIFETIME`].
@@ -206,12 +414,22 @@ pub struct State {
     pub volume: f32,
     pub discord_rpc: bool,
     pub crossfade: f32,
+    /// The last non-zero crossfade length (seconds), so switching crossfade
+    /// off and on again in Settings returns to the user's length. Session
+    /// state: seeded from the saved setting, [`DEFAULT_CROSSFADE_SECS`] when
+    /// crossfade was off at launch.
+    pub crossfade_memory: f32,
     pub update_notifications: bool,
     pub downloads: DownloadState,
     /// Launch-time update check result (drives the dismissible banner).
     pub update_banner: Option<UpdateStatus>,
     /// Cached update check result for the Settings view.
     pub update_status: Option<UpdateStatus>,
+    /// An update check is in flight (the launch check, or "Check now"). The
+    /// Settings row says "Checking…" only while this is set: with launch checks
+    /// turned off, or after a failed check, nothing is running and the row must
+    /// not claim otherwise.
+    pub update_checking: bool,
     /// Network reachability; offline greys out un-downloaded tracks.
     pub online: bool,
     /// Dev-only placeholder-data mode (`RIFT_PREVIEW=1`).
@@ -264,25 +482,9 @@ pub struct State {
     pub window_maximized: bool,
 
     // ------------------------------------------------------- cover cache
-    /// Cover-art texture cache keyed by URL.
-    ///
-    /// Bounded twice. `app.rs` evicts the oldest decoded textures once
-    /// [`MAX_CACHED_COVERS`] is reached (each 256 px RGBA8 cover is 256 KiB of
-    /// VRAM), and [`State::request_cover`] evicts failed/in-flight entries once
-    /// the map exceeds [`MAX_CACHED_COVER_ENTRIES`], so URLs that never decode
-    /// (offline/failed fetches) cannot accumulate for the session. Entry-cap
-    /// eviction never picks an entry that owns a live texture; the texture
-    /// trimmer removes those entries together with their texture.
-    pub covers: HashMap<String, CoverEntry>,
-    /// Insertion order of [`Self::covers`] keys, oldest first.
-    ///
-    /// Drives [`State::request_cover`]'s eviction of never-decoded entries and
-    /// is kept in sync by [`State::remove_cover`]. Entries that own a texture
-    /// are rotated to the back, never dropped, so the order stays usable while
-    /// the texture trimmer catches up.
-    pub cover_order: VecDeque<String>,
-    /// URLs the controller should fetch (deduplicated; drained each frame).
-    pub cover_requests: Vec<String>,
+    /// Cover-art cache keyed by URL; see [`CoverCache`] for why it is the one
+    /// interior-mutable part of the model.
+    pub covers: RefCell<CoverCache>,
     /// Next texture id to hand out for cover art (font atlas uses low ids).
     pub next_texture_id: TextureId,
 }
@@ -299,10 +501,12 @@ impl Default for State {
             volume: 1.0,
             discord_rpc: true,
             crossfade: 0.0,
+            crossfade_memory: DEFAULT_CROSSFADE_SECS,
             update_notifications: true,
             downloads: DownloadState::default(),
             update_banner: None,
             update_status: None,
+            update_checking: false,
             online: true,
             preview: false,
 
@@ -321,9 +525,7 @@ impl Default for State {
             sidebar_width: crate::theme::Theme::default().sidebar_width,
             window_maximized: false,
 
-            covers: HashMap::new(),
-            cover_order: VecDeque::new(),
-            cover_requests: Vec::new(),
+            covers: RefCell::new(CoverCache::default()),
             next_texture_id: 1024,
         }
     }
@@ -341,8 +543,12 @@ impl State {
         self.downloads = b.downloads;
         self.discord_rpc = b.discord_rpc;
         self.crossfade = b.crossfade;
+        self.remember_crossfade(b.crossfade);
         self.update_notifications = b.update_notifications;
         self.preview = b.preview;
+        // The controller starts the launch check exactly when notifications are
+        // on (and there is a backend to ask).
+        self.update_checking = b.update_notifications && !b.preview;
     }
 
     /// The playing collection's source tag (`"liked"`, `"playlist:<id>"`, …),
@@ -481,105 +687,33 @@ impl State {
 
     /// Cover texture for a URL, if it has finished loading.
     pub fn cover_texture(&self, url: &str) -> Option<TextureId> {
-        self.covers.get(url).and_then(|c| c.texture)
+        self.covers
+            .borrow()
+            .get(url.trim())
+            .and_then(|entry| entry.texture)
     }
 
     /// Mark a cover URL as needed; the controller fetches it if it has not been
     /// requested yet. Returns the texture if already available.
     ///
-    /// Inserting a new URL can evict the oldest never-decoded entry once the
-    /// map exceeds [`MAX_CACHED_COVER_ENTRIES`] (see [`Self::remove_cover`]).
-    pub fn request_cover(&mut self, url: &str) -> Option<TextureId> {
-        if url.is_empty() {
-            return None;
-        }
-        let is_new = match self.covers.entry(url.to_string()) {
-            Entry::Vacant(slot) => {
-                slot.insert(CoverEntry::default());
-                true
-            }
-            Entry::Occupied(_) => false,
-        };
-        if is_new {
-            self.cover_order.push_back(url.to_string());
-            self.evict_untextured_covers();
-        }
-        let entry = self.covers.get_mut(url)?;
-        if let Some(id) = entry.texture {
-            return Some(id);
-        }
-        if !entry.requested && !entry.failed {
-            entry.requested = true;
-            self.cover_requests.push(url.to_string());
-        }
-        None
+    /// Takes `&self`: asking for a cover is the one write drawing code makes,
+    /// and it goes to the interior-mutable [`CoverCache`] so the screens can
+    /// hold shared borrows of the rest of the state while they draw.
+    pub fn request_cover(&self, url: &str) -> Option<TextureId> {
+        self.covers.borrow_mut().request(url)
     }
 
-    /// Remove a cover entry and its insertion-order slot.
-    ///
-    /// Used by `app.rs` when it releases an evicted texture (the caller drops
-    /// the GPU image) and by the failed/in-flight eviction fallback.
-    pub fn remove_cover(&mut self, url: &str) {
-        let _ = self.covers.remove(url);
-        self.cover_order.retain(|ordered| ordered != url);
+    /// Record `secs` as the length to return to when crossfade is switched back
+    /// on. Zero (off) and nonsense values leave the memory alone.
+    pub fn remember_crossfade(&mut self, secs: f32) {
+        if secs.is_finite() && secs > 0.0 {
+            self.crossfade_memory = secs;
+        }
     }
 
-    /// Evict never-decoded covers — failed or still in flight — oldest first,
-    /// until [`Self::covers`] is back within [`MAX_CACHED_COVER_ENTRIES`].
-    ///
-    /// Entries that own a texture are never removed here: dropping one would
-    /// orphan its GPU image. Those are `app.rs`'s responsibility (it removes the
-    /// texture and the entry together via [`Self::remove_cover`]); this cap only
-    /// stops URLs that never decode from accumulating all session.
-    fn evict_untextured_covers(&mut self) {
-        if self.covers.len() <= MAX_CACHED_COVER_ENTRIES {
-            return;
-        }
-        // At most one pass over the insertion order: textured entries are
-        // rotated to the back, everything else is a candidate.
-        let passes = self.cover_order.len();
-        for _ in 0..=passes {
-            if self.covers.len() <= MAX_CACHED_COVER_ENTRIES {
-                break;
-            }
-            let Some(url) = self.cover_order.pop_front() else {
-                break;
-            };
-            let owns_texture = self
-                .covers
-                .get(&url)
-                .is_some_and(|entry| entry.texture.is_some());
-            if owns_texture {
-                self.cover_order.push_back(url);
-            } else {
-                let _ = self.covers.remove(&url);
-            }
-        }
-        // Defensive fallback for entries that are absent from `cover_order`
-        // (only possible if a caller built `covers` directly): keep the map
-        // bounded anyway, preferring failed entries over in-flight ones and
-        // still never touching a textured entry.
-        if self.covers.len() > MAX_CACHED_COVER_ENTRIES {
-            let excess = self.covers.len() - MAX_CACHED_COVER_ENTRIES;
-            let mut victims: Vec<String> = self
-                .covers
-                .iter()
-                .filter(|(_, entry)| entry.texture.is_none() && entry.failed)
-                .map(|(url, _)| url.clone())
-                .take(excess)
-                .collect();
-            let remaining = excess - victims.len();
-            victims.extend(
-                self.covers
-                    .iter()
-                    .filter(|(_, entry)| entry.texture.is_none() && !entry.failed)
-                    .map(|(url, _)| url.clone())
-                    .take(remaining),
-            );
-            for url in victims {
-                self.remove_cover(&url);
-            }
-        }
+    /// Remove a cover entry (see [`CoverCache::remove`]).
+    pub fn remove_cover(&self, url: &str) {
+        self.covers.borrow_mut().remove(url);
     }
 }
 
@@ -596,6 +730,15 @@ pub enum DownloadStatus {
 /// tracks' offline copies, which then can't be removed individually.
 pub fn playlist_fully_downloaded(p: &Playlist, downloaded: &HashSet<String>) -> bool {
     !p.tracks.is_empty() && p.tracks.iter().all(|t| downloaded.contains(&t.id))
+}
+
+/// "1 song" / "12 songs": a track count with the right plural.
+pub fn songs_label(n: usize) -> String {
+    if n == 1 {
+        "1 song".to_owned()
+    } else {
+        format!("{n} songs")
+    }
 }
 
 /// Human-readable total duration for a collection subtitle, e.g. "1 hr 23 min".
@@ -1034,11 +1177,11 @@ mod tests {
 
     #[test]
     fn cover_entry_cache_evicts_untextured_urls_but_keeps_live_textures() {
-        let mut state = State::default();
+        let state = State::default();
         // The oldest entry owns a live texture: later eviction must skip it.
         let live = "https://img.example/live";
         assert_eq!(state.request_cover(live), None);
-        if let Some(entry) = state.covers.get_mut(live) {
+        if let Some(entry) = state.covers.borrow_mut().get_mut(live) {
             entry.texture = Some(1024);
         }
 
@@ -1047,15 +1190,15 @@ mod tests {
         for index in 0..(MAX_CACHED_COVER_ENTRIES * 3) {
             let url = format!("https://img.example/failed/{index}");
             assert_eq!(state.request_cover(&url), None);
-            if let Some(entry) = state.covers.get_mut(&url) {
+            if let Some(entry) = state.covers.borrow_mut().get_mut(&url) {
                 entry.failed = true;
                 entry.requested = false;
             }
         }
         assert!(
-            state.covers.len() <= MAX_CACHED_COVER_ENTRIES,
+            state.covers.borrow().len() <= MAX_CACHED_COVER_ENTRIES,
             "failed cover urls must stay bounded, got {}",
-            state.covers.len()
+            state.covers.borrow().len()
         );
         assert_eq!(
             state.cover_texture(live),
@@ -1063,19 +1206,19 @@ mod tests {
             "the entry cap must never evict an entry that owns a live texture"
         );
         assert_eq!(
-            state.cover_order.len(),
-            state.covers.len(),
+            state.covers.borrow().order.len(),
+            state.covers.borrow().len(),
             "eviction keeps the insertion order in sync"
         );
 
         // A cover that loads after all those failures still works.
         let fresh = "https://img.example/fresh";
         assert_eq!(state.request_cover(fresh), None);
-        if let Some(entry) = state.covers.get_mut(fresh) {
+        if let Some(entry) = state.covers.borrow_mut().get_mut(fresh) {
             entry.texture = Some(1025);
         }
         assert_eq!(state.cover_texture(fresh), Some(1025));
-        assert!(state.covers.len() <= MAX_CACHED_COVER_ENTRIES);
+        assert!(state.covers.borrow().len() <= MAX_CACHED_COVER_ENTRIES);
     }
 
     #[test]

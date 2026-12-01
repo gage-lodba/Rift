@@ -1,12 +1,10 @@
 //! Playback control commands: load/play tracks, transport, volume, shuffle,
 //! repeat, and related persisted settings.
 
-use rift_types::{PlaybackState, Progress, Track};
-use tracing::warn;
+use rift_types::Track;
 
 use crate::audio::AudioCmd;
 use crate::backend::BackendHandle;
-use crate::event::BackendEvent;
 use crate::player;
 use crate::util::LockExt;
 
@@ -27,7 +25,7 @@ impl BackendHandle {
     ///
     /// Returns `"nothing to play"` when `tracks` is empty or `start` is out of
     /// range. Fetch/decode failures happen later in the spawned playback task
-    /// and are reported through [`BackendEvent::Error`], not here.
+    /// and are reported through [`BackendEvent::Error`](crate::BackendEvent::Error), not here.
     pub async fn play_tracks(
         &self,
         tracks: Vec<Track>,
@@ -53,7 +51,7 @@ impl BackendHandle {
     ///
     /// Currently never fails; the `Result` is part of the preserved command
     /// signature, and a track that cannot be fetched surfaces later through
-    /// [`BackendEvent::Error`].
+    /// [`BackendEvent::Error`](crate::BackendEvent::Error).
     pub async fn play_track(&self, track: Track) -> Result<(), String> {
         if crate::settings::preview_mode() {
             return Ok(());
@@ -84,46 +82,10 @@ impl BackendHandle {
     ///
     /// No-op unless playback is playing or paused, and a non-finite (`NaN`)
     /// position is ignored rather than stored. Emits a
-    /// [`BackendEvent::Progress`] so the seek bar lands immediately rather than
+    /// [`BackendEvent::Progress`](crate::BackendEvent::Progress) so the seek bar lands immediately rather than
     /// waiting for the next audio-thread tick, and re-syncs Discord's time bar.
     pub fn seek(&self, position: f64) {
-        let (progress, pstate) = {
-            let mut core = self.inner.player.core.lock_safe();
-            if core.state != PlaybackState::Playing && core.state != PlaybackState::Paused {
-                return;
-            }
-            let Some(position) = sanitize_seek(position, core.duration.max(0.0)) else {
-                // A NaN position would wedge the seek bar and the crossfade arm
-                // permanently (every comparison with it is false, so nothing can
-                // ever reset it). Do nothing rather than jumping to the start.
-                warn!("ignoring a non-finite seek position");
-                return;
-            };
-            core.position = position;
-            // Record the seek for a crossfade that is mid-acknowledgement: the
-            // audio thread may apply this seek to the *incoming* track after the
-            // crossfade command, so the commit must not reset the bar to zero.
-            core.seek_epoch = core.seek_epoch.wrapping_add(1);
-            core.seek_target = position;
-            // Re-evaluate the crossfade arm from the new position: a backward seek
-            // out of the overlap window should let the crossfade arm again.
-            core.crossfade_armed_for = None;
-            (
-                Progress {
-                    position: core.position,
-                    duration: core.duration,
-                },
-                core.state,
-            )
-        };
-        let _ = self
-            .inner
-            .player
-            .audio
-            .send(AudioCmd::Seek(progress.position));
-        self.inner.emit(BackendEvent::Progress(progress));
-        // Re-sync Discord's elapsed/remaining bar to the new position.
-        self.inner.discord.set_state(pstate, progress.position);
+        player::seek(&self.inner, player::SeekTo::Absolute(position));
     }
 
     /// Live volume change (fires continuously while the slider is dragged):
@@ -210,18 +172,9 @@ fn clamp_setting(value: f32, max: f32) -> f32 {
     }
 }
 
-/// Clamp a seek position into `0.0..=duration`, treating NaN as "no seek".
-///
-/// NaN is ignored rather than mapped to 0.0: jumping to the start on a bad
-/// command is worse than not seeking at all, and (unlike volume) there is no
-/// persisted value to keep consistent. Infinity clamps into the track's range.
-fn sanitize_seek(position: f64, duration: f64) -> Option<f64> {
-    (!position.is_nan()).then(|| position.clamp(0.0, duration))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{clamp_setting, sanitize_seek};
+    use super::clamp_setting;
 
     /// A NaN must never reach `PlayerCore` or `settings.json`; finite values are
     /// clamped and infinities clamp to the ends.
@@ -238,17 +191,5 @@ mod tests {
         assert_eq!(clamp_setting(3.0, 1.0), 1.0);
         assert_eq!(clamp_setting(f32::INFINITY, 1.0), 1.0);
         assert_eq!(clamp_setting(f32::NEG_INFINITY, 1.0), 0.0);
-    }
-
-    #[test]
-    fn a_nan_seek_is_ignored_and_infinities_clamp_into_the_track() {
-        assert_eq!(sanitize_seek(f64::NAN, 100.0), None);
-        assert_eq!(sanitize_seek(-5.0, 100.0), Some(0.0));
-        assert_eq!(sanitize_seek(500.0, 100.0), Some(100.0));
-        assert_eq!(sanitize_seek(f64::INFINITY, 100.0), Some(100.0));
-        assert_eq!(sanitize_seek(f64::NEG_INFINITY, 100.0), Some(0.0));
-        assert_eq!(sanitize_seek(42.5, 100.0), Some(42.5));
-        // A not-yet-known duration still yields a finite position.
-        assert_eq!(sanitize_seek(3.0, 0.0), Some(0.0));
     }
 }

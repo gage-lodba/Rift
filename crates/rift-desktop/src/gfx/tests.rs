@@ -999,3 +999,74 @@ fn a_clamped_swapchain_extent_does_not_keep_requesting_a_resize() {
     assert!(window_size_changed(&mut requested, [0, 0]));
     assert_eq!(requested, [1, 1], "a zero size must not become the extent");
 }
+
+/// Only an in-place region update writes into an image an earlier frame may
+/// still be sampling; that is the case the windowed path must release the
+/// previous frame for before uploading. Fresh images (created, or a whole
+/// replacement) are never in use by an older frame.
+#[test]
+fn only_region_updates_write_into_live_textures() {
+    use crate::gfx::paint::{TextureRegion, TextureUpdate, TextureUpload};
+
+    let mut paint = PaintList::default();
+    assert!(!crate::gfx::writes_into_live_textures(&paint));
+
+    paint
+        .created
+        .push(TextureUpload::new(7, 1, 1, vec![255; 4]));
+    paint.updated.push(TextureUpdate::Whole(TextureUpload::new(
+        8,
+        1,
+        1,
+        vec![0; 4],
+    )));
+    paint.dropped.push(9);
+    assert!(
+        !crate::gfx::writes_into_live_textures(&paint),
+        "whole uploads allocate a new image"
+    );
+
+    paint.updated.push(TextureUpdate::Region(TextureRegion::new(
+        8,
+        0,
+        0,
+        1,
+        1,
+        vec![0; 4],
+    )));
+    assert!(crate::gfx::writes_into_live_textures(&paint));
+}
+
+/// A lost device is recognised wherever it sits in the error chain — tagged by
+/// the swapchain paths or reported by the driver under another path's context —
+/// and nothing else is mistaken for it.
+#[test]
+fn a_lost_device_is_recognised_through_the_error_chain() {
+    use crate::gfx::{is_device_lost, DeviceLost};
+    use anyhow::Context as _;
+    use vulkano::{Validated, VulkanError};
+
+    let tagged = anyhow::Error::new(DeviceLost).context("presenting a frame");
+    assert!(is_device_lost(&tagged));
+
+    let raw: Result<(), VulkanError> = Err(VulkanError::DeviceLost);
+    assert!(is_device_lost(
+        &raw.context("waiting for the texture upload").unwrap_err()
+    ));
+
+    let validated: Result<(), Validated<VulkanError>> =
+        Err(Validated::Error(VulkanError::DeviceLost));
+    assert!(is_device_lost(
+        &validated
+            .context("flushing the texture upload")
+            .unwrap_err()
+    ));
+
+    let other: Result<(), VulkanError> = Err(VulkanError::OutOfDeviceMemory);
+    assert!(!is_device_lost(
+        &other.context("growing a buffer").unwrap_err()
+    ));
+    assert!(!is_device_lost(&anyhow::anyhow!(
+        "presenting a frame: nope"
+    )));
+}

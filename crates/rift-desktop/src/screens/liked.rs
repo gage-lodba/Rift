@@ -34,11 +34,9 @@ pub fn view(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, area: Rec
         );
         return;
     }
-    // Move the liked list out of `State` for the frame: the header and the row
-    // painters need `&mut State` (cover requests), so borrowing the list straight
-    // from `state.library` would conflict, and cloning every track per frame
-    // would allocate on the hot path. It goes back before returning.
-    let tracks = std::mem::take(&mut state.library.liked);
+    // Drawn straight from the library: the header and the row painters only
+    // read the state (cover requests go to its interior-mutable cache).
+    let tracks = &state.library.liked;
     y = pages::collection_head(
         ui,
         state,
@@ -47,7 +45,7 @@ pub fn view(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, area: Rec
             x: area.x,
             y,
             w: area.w,
-            tracks: &tracks,
+            tracks,
             source: Some("liked"),
             id_key: "liked",
         },
@@ -64,10 +62,9 @@ pub fn view(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, area: Rec
         state,
         actions,
         Rect::new(area.x, y, area.w, track_list::list_height(tracks.len())),
-        &tracks,
+        tracks,
         &opts,
     );
-    state.library.liked = tracks;
 }
 
 #[cfg(test)]

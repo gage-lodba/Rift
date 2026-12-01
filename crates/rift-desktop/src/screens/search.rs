@@ -98,7 +98,7 @@ pub fn view(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, area: Rec
             } else if state.search.songs.is_empty() {
                 pages::empty(ui, area.x, y, area.w, "No results.");
             } else {
-                let tracks = std::mem::take(&mut state.search.songs);
+                let tracks = &state.search.songs;
                 let opts = track_list::TrackListOpts {
                     id: "search-songs",
                     ..track_list::TrackListOpts::default()
@@ -108,36 +108,27 @@ pub fn view(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, area: Rec
                     state,
                     actions,
                     Rect::new(area.x, y, area.w, track_list::list_height(tracks.len())),
-                    &tracks,
+                    tracks,
                     &opts,
                 );
-                state.search.songs = tracks;
             }
         }
-        SearchTab::Artists => {
-            let artists = state.search.artists.take();
-            match artists.as_deref() {
-                Some(artists) if !artists.is_empty() => {
-                    pages::artist_grid(ui, state, actions, area.x, y, area.w, artists);
-                }
-                other => {
-                    pages::empty(ui, area.x, y, area.w, lazy_tab_message(other));
-                }
+        SearchTab::Artists => match state.search.artists.as_deref() {
+            Some(artists) if !artists.is_empty() => {
+                pages::artist_grid(ui, state, actions, area.x, y, area.w, artists);
             }
-            state.search.artists = artists;
-        }
-        SearchTab::Albums => {
-            let albums = state.search.albums.take();
-            match albums.as_deref() {
-                Some(albums) if !albums.is_empty() => {
-                    pages::album_grid(ui, state, actions, area.x, y, area.w, albums);
-                }
-                other => {
-                    pages::empty(ui, area.x, y, area.w, lazy_tab_message(other));
-                }
+            other => {
+                pages::empty(ui, area.x, y, area.w, lazy_tab_message(other));
             }
-            state.search.albums = albums;
-        }
+        },
+        SearchTab::Albums => match state.search.albums.as_deref() {
+            Some(albums) if !albums.is_empty() => {
+                pages::album_grid(ui, state, actions, area.x, y, area.w, albums);
+            }
+            other => {
+                pages::empty(ui, area.x, y, area.w, lazy_tab_message(other));
+            }
+        },
     }
 }
 

@@ -392,6 +392,19 @@ impl RiftBackend {
             source,
         })?;
         info!("data dir: {}", data_dir.display());
+        // Temp files a previous run left behind when it died mid-save (each
+        // save uses a fresh name, so nothing else ever removes them). Preview
+        // mode leaves the profile untouched, as everywhere else.
+        if !crate::settings::preview_mode() {
+            let now = std::time::SystemTime::now();
+            let swept: usize = [data_dir.clone(), data_dir.join("downloads")]
+                .iter()
+                .map(|dir| crate::util::sweep_stale_temp_files(dir, now))
+                .sum();
+            if swept > 0 {
+                info!("removed {swept} temp file(s) left by an interrupted save");
+            }
+        }
         debug!("startup: data directory +{:.1} ms", elapsed_ms());
 
         let yt = rift_ytmusic::Client::new().map_err(|e| {
@@ -406,7 +419,12 @@ impl RiftBackend {
 
         let library = Arc::new(Mutex::new(LibraryStore::load(&data_dir, &durable)));
         debug!("startup: library load +{:.1} ms", elapsed_ms());
-        let downloads = Arc::new(Downloads::load(data_dir.join("downloads")));
+        // Preview mode reads the offline folder but never tidies it: the profile
+        // underneath the placeholder UI is the user's real one.
+        let downloads = Arc::new(Downloads::load_as(
+            data_dir.join("downloads"),
+            !crate::settings::preview_mode(),
+        ));
         debug!("startup: downloads scan +{:.1} ms", elapsed_ms());
         let settings = SettingsStore::load(&data_dir, &durable);
         let volume = settings.data.volume;
@@ -499,6 +517,7 @@ impl RiftBackend {
             playback_path,
             persist: Persister::spawn(),
             last_session: Mutex::new(None),
+            prefetched: Mutex::new(crate::player::PrefetchSlot::default()),
         });
         debug!("startup: http client (TLS) +{:.1} ms", elapsed_ms());
 
@@ -673,6 +692,19 @@ impl RiftBackend {
         // shutdown barrier cover it too, so a removed capped/`_` entry cannot
         // survive a clean quit just because its write was still queued.
         self.handle.inner.downloads.flush_names();
+        // The session snapshot is best-effort, but a clean quit is precisely
+        // when its last write is still queued: the queue the user arranged just
+        // before closing the window is the one they expect back. Bounded, so a
+        // wedged disk cannot hold the quit up for a convenience file.
+        if !self
+            .handle
+            .inner
+            .player
+            .persist
+            .flush(crate::util::PERSIST_FLUSH_TIMEOUT)
+        {
+            tracing::debug!("the playback snapshot did not flush before shutdown");
+        }
     }
 }
 
@@ -812,8 +844,11 @@ where
     }
 
     if repaired > 0 {
-        let snapshot = library.lock_safe().data.clone();
-        emit(&snapshot);
+        // Emitted with the lock held, like every other library broadcast, so
+        // this snapshot cannot be sent after a newer one (see
+        // `BackendInner::emit_library`).
+        let guard = library.lock_safe();
+        emit(&guard.data);
     }
     repaired
 }
@@ -1362,6 +1397,47 @@ mod tests {
         // Releasing the last clone is the writer's final drain point; it must
         // succeed cleanly after shutdown (nothing left queued that fails to write).
         drop(keep_alive);
+    }
+
+    /// A clean quit must not lose the last queue change: the session snapshot
+    /// is written by a background thread, and before the shutdown barrier
+    /// covered it the final write was simply dropped with the process.
+    ///
+    /// The persister is held busy by a slow job so the mode change queues
+    /// behind it; only a shutdown that waits for the queue can leave the change
+    /// on disk.
+    #[test]
+    fn shutdown_flushes_the_pending_playback_snapshot() {
+        use std::time::Duration;
+
+        if skip_headless_windows_ci() {
+            return;
+        }
+        let _backend_guard = BACKEND_TEST_LOCK.lock_safe();
+
+        let dir = crate::util::testing::TempDir::new("backend-shutdown-session");
+        let (backend, _events) =
+            RiftBackend::new(BackendConfig::new().with_data_dir(dir.path().to_path_buf()))
+                .expect("the backend must start without a window or a network");
+        let playback_path = backend.handle().inner.player.playback_path.clone();
+
+        backend
+            .handle()
+            .inner
+            .player
+            .persist
+            .write(dir.join("slow-marker.json"), (), |()| {
+                std::thread::sleep(Duration::from_millis(150));
+                Ok(b"slow".to_vec())
+            })
+            .expect("queue the slow job");
+        // Changes the snapshot (shuffle on), so it is queued for persistence.
+        backend.toggle_shuffle();
+        backend.shutdown();
+
+        let restored = crate::player::load_snapshot(&playback_path)
+            .expect("the snapshot queued just before shutdown must be on disk");
+        assert!(restored.shuffle, "the last mode change survived the quit");
     }
 
     // -----------------------------------------------------------------------

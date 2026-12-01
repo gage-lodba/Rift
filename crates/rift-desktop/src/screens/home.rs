@@ -7,8 +7,6 @@
 //! 12 recently played rows (54 px each). All of it scrolls inside `main`; this
 //! function returns the total content height so the root can size the scrollbar.
 
-use std::fmt::Write as _;
-
 use crate::state::{Action, State};
 use crate::ui::{Id, Rect, Ui};
 
@@ -30,11 +28,7 @@ pub fn home(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, content: 
     let (cols, card_w) = cards::grid_metrics(content.w, theme.card_min_width, theme.card_gap);
     let cover = (card_w - cards::CARD_PADDING * 2.0).max(1.0);
     let card_h = cards::card_height(cover);
-    // Move the playlist list out of `State` for the card grid: `cards::card`
-    // needs `&mut State` for cover requests, so borrowing the list straight from
-    // `state.library` would conflict — and cloning every playlist (with all its
-    // tracks) per frame would allocate on the hot path.
-    let playlists = std::mem::take(&mut state.library.playlists);
+    let playlists = &state.library.playlists;
     let total = playlists.len() + 1;
     // One reused buffer for the subtitle strings ("N songs") instead of a
     // `format!` allocation per card per frame.
@@ -60,7 +54,7 @@ pub fn home(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, content: 
                 .map(|t| t.cover.clone())
                 .unwrap_or_default();
             sub.clear();
-            let _ = write!(sub, "{liked_len} songs");
+            sub.push_str(&crate::state::songs_label(liked_len));
             let resp = cards::card(
                 ui,
                 state,
@@ -99,7 +93,7 @@ pub fn home(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, content: 
                 None
             };
             sub.clear();
-            let _ = write!(sub, "{count} songs");
+            sub.push_str(&crate::state::songs_label(count));
             let resp = cards::card(
                 ui,
                 state,
@@ -148,7 +142,6 @@ pub fn home(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, content: 
             }
         }
     }
-    state.library.playlists = playlists;
     let rows = total.div_ceil(cols.max(1));
     y += rows as f32 * card_h + rows.saturating_sub(1) as f32 * theme.card_gap;
     y += 26.0; // `.card-grid { margin-bottom: 26px }`
@@ -156,10 +149,9 @@ pub fn home(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, content: 
     // ---- "Recently played" ----
     y = cards::section_header(ui, content.x, y, content.w, "Recently played");
 
-    // The old app: `library.recently_played.iter().take(12)`. Move the list out
-    // for the frame (the row painters need `&mut State`) and restore it below;
-    // only the first 12 are drawn.
-    let recent = std::mem::take(&mut state.library.recently_played);
+    // The old app: `library.recently_played.iter().take(12)`; only the first 12
+    // are drawn.
+    let recent = &state.library.recently_played;
     let shown = recent.len().min(12);
     if shown == 0 {
         let empty_h = 17.0 + 96.0;
@@ -186,7 +178,6 @@ pub fn home(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, content: 
         let full = Rect::new(content.x, y, content.w, shown as f32 * cards::TROW_HEIGHT);
         y += track_list::track_list(ui, state, actions, full, &recent[..shown], &opts);
     }
-    state.library.recently_played = recent;
 
     // Height of the content this function drew. The scroll container that calls
     // it adds the main area's top *and* bottom padding itself; adding the bottom

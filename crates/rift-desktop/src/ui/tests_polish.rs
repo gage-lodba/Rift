@@ -121,6 +121,30 @@ fn dynamic_scroll_uses_previous_content_height() {
     assert_eq!(r.max_offset, 800.0);
 }
 
+/// Content that goes from tall to empty must drop its scroll range: a measured
+/// height of zero is "empty", not "unknown".
+#[test]
+fn dynamic_scroll_forgets_its_range_when_the_content_empties() {
+    let mut ui = Ui::new();
+    let id = Id::from_str("dyn-scroll-empties");
+    let rect = Rect::new(0.0, 0.0, 400.0, 200.0);
+    let draw = |ui: &mut Ui, height: f32| {
+        ui.scroll_area_stable_dynamic(id, rect, |_ui, _content| ((), height))
+            .1
+    };
+    frame(&mut ui, input_at(0.0), |ui| draw(ui, 1000.0));
+    let mut wheel = input_at(0.016);
+    wheel.mouse_pos = (100.0, 100.0);
+    wheel.scroll = (0.0, -300.0);
+    let (r, _) = frame(&mut ui, wheel, |ui| draw(ui, 1000.0));
+    assert_eq!(r.offset, 300.0);
+
+    let (r, _) = frame(&mut ui, input_at(0.032), |ui| draw(ui, 0.0));
+    assert_eq!(r.max_offset, 0.0, "nothing left to scroll");
+    assert_eq!(r.offset, 0.0, "the stale offset is clamped away");
+    assert_eq!(ui.scroll_content_height(id), 0.0);
+}
+
 // ---------------------------------------------------------------------------
 // menus
 // ---------------------------------------------------------------------------

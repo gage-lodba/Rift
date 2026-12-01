@@ -128,8 +128,10 @@ pub fn view(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, area: Rec
             SWITCH_H,
         );
         if ui.switch(switch, &mut crossfade_on).changed {
+            // Turning it back on restores the length it had, not a fixed
+            // default (`State::crossfade_memory`).
             actions.push(if crossfade_on {
-                Action::SetCrossfade(6.0)
+                Action::SetCrossfade(state.crossfade_memory)
             } else {
                 Action::SetCrossfade(0.0)
             });

@@ -75,6 +75,12 @@ impl Ui {
                 width += self.fonts_mut().advance(ch, style) + spacing;
             }
         }
+        // The loop only compares a boundary once the *next* character starts,
+        // so the last character still needs the same nearest-boundary test: a
+        // click on its left half belongs before it, not after.
+        if width > x && (width - x) >= (x - last_width) {
+            return last_boundary;
+        }
         text.len()
     }
 }

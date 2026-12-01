@@ -78,7 +78,7 @@ fn repeated_frames_reuse_the_liked_index() {
     let mut sim = Sim::new();
     {
         let mut draw = |ui: &mut Ui, actions: &mut Vec<Action>| {
-            crate::screens::track_list::track_list(ui, &mut state, actions, rect, &tracks, &opts);
+            crate::screens::track_list::track_list(ui, &state, actions, rect, &tracks, &opts);
         };
         for _ in 0..10 {
             sim.step(&mut draw);
@@ -96,7 +96,7 @@ fn repeated_frames_reuse_the_liked_index() {
 #[test]
 fn kebab_click_opens_the_track_menu() {
     let _guard = menu::lock_for_tests();
-    let mut state = rich_state();
+    let state = rich_state();
     let tracks = vec![rich_track()];
     let rect = Rect::new(100.0, 100.0, 766.0, 54.0);
     let opts = TrackListOpts {
@@ -105,7 +105,7 @@ fn kebab_click_opens_the_track_menu() {
     };
     let mut sim = Sim::new();
     let mut draw = |ui: &mut Ui, actions: &mut Vec<Action>| {
-        crate::screens::track_list::track_list(ui, &mut state, actions, rect, &tracks, &opts);
+        crate::screens::track_list::track_list(ui, &state, actions, rect, &tracks, &opts);
         menu::layer(ui, actions);
     };
     sim.step(&mut draw); // establish hover / row ids
@@ -130,7 +130,7 @@ fn kebab_click_opens_the_track_menu() {
 #[test]
 fn heart_click_emits_toggle_like_without_playing() {
     let _guard = menu::lock_for_tests();
-    let mut state = rich_state();
+    let state = rich_state();
     let tracks = vec![rich_track()];
     let rect = Rect::new(100.0, 100.0, 766.0, 54.0);
     let opts = TrackListOpts {
@@ -139,7 +139,7 @@ fn heart_click_emits_toggle_like_without_playing() {
     };
     let mut sim = Sim::new();
     let mut draw = |ui: &mut Ui, actions: &mut Vec<Action>| {
-        crate::screens::track_list::track_list(ui, &mut state, actions, rect, &tracks, &opts);
+        crate::screens::track_list::track_list(ui, &state, actions, rect, &tracks, &opts);
         menu::layer(ui, actions);
     };
     sim.step(&mut draw); // hover (reveals the kebab; heart is always visible)
@@ -522,6 +522,106 @@ fn track_menu_matches_the_old_order() {
     )));
 }
 
+/// A fully downloaded playlist pins its tracks' offline copies: the row menu
+/// shows the inert "Kept offline by a playlist" entry instead of "Remove
+/// download". Any other downloaded track is an ordinary download.
+#[test]
+fn a_kept_offline_playlists_rows_read_as_pinned() {
+    let t = track("t1", "Song", Some(100));
+    let mut state = State {
+        library: Library {
+            playlists: vec![Playlist {
+                id: "pl-1".into(),
+                name: "Mix".into(),
+                tracks: vec![t.clone()],
+            }],
+            ..Library::default()
+        },
+        ..State::default()
+    };
+    state.downloads.downloaded.insert("t1".into());
+    let labels = |entries: &[menu::Entry]| -> Vec<String> {
+        entries
+            .iter()
+            .filter_map(|e| match e {
+                menu::Entry::Item { item, .. } => Some(item.label.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let pinned = track_menu_entries(&state, &t, Some("pl-1"));
+    assert!(
+        labels(&pinned).contains(&"Kept offline by a playlist".to_owned()),
+        "{:?}",
+        labels(&pinned)
+    );
+    assert!(!labels(&pinned).contains(&"Remove download".to_owned()));
+
+    // A downloaded track no fully downloaded playlist holds is not pinned.
+    let other = track("t2", "Other", Some(100));
+    state.downloads.downloaded.insert("t2".into());
+    let plain = track_menu_entries(&state, &other, None);
+    assert!(labels(&plain).contains(&"Remove download".to_owned()));
+}
+
+/// The accent check on a downloaded row is a button: it removes the download,
+/// does not play the row, and does nothing when a playlist pins the copy.
+#[test]
+fn the_downloaded_check_removes_the_download_unless_pinned() {
+    let _guard = menu::lock_for_tests();
+    let tracks = vec![rich_track()];
+    let rect = Rect::new(100.0, 100.0, 766.0, 54.0);
+    // Right to left: 10 px padding, the 56 px actions tail, the duration
+    // column, then the 28 px download button.
+    let check = (
+        rect.right()
+            - 10.0
+            - cards::TROW_ACTIONS_W
+            - cards::TROW_GAP
+            - cards::TROW_DUR_W
+            - cards::TROW_GAP
+            - cards::TROW_DL_W * 0.5,
+        rect.y + 27.0,
+    );
+    for (kept_offline, expect_remove) in [(false, true), (true, false)] {
+        let mut state = rich_state();
+        state.downloads.downloaded.insert(tracks[0].id.clone());
+        if kept_offline {
+            // A fully downloaded playlist that holds the track pins its copy.
+            state.library.playlists.push(Playlist {
+                id: "pl-pin".into(),
+                name: "Pinned".into(),
+                tracks: tracks.clone(),
+            });
+        }
+        let opts = TrackListOpts {
+            id: "dl-check-test",
+            ..TrackListOpts::default()
+        };
+        let mut sim = Sim::new();
+        let mut draw = |ui: &mut Ui, actions: &mut Vec<Action>| {
+            crate::screens::track_list::track_list(ui, &state, actions, rect, &tracks, &opts);
+            menu::layer(ui, actions);
+        };
+        sim.step(&mut draw);
+        let actions = sim.click(check, &mut draw);
+        let removed = actions.iter().any(
+            |a| matches!(a, Action::RemoveDownloads(ids) if ids == &vec![tracks[0].id.clone()]),
+        );
+        assert_eq!(
+            removed, expect_remove,
+            "kept_offline={kept_offline}: {actions:?}"
+        );
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, Action::PlayTracks { .. } | Action::DownloadTracks(_))),
+            "the check must not play or re-download the row: {actions:?}"
+        );
+    }
+}
+
 #[test]
 fn blocked_by_other_playlist_ignores_the_collection_itself() {
     let mut state = State {
@@ -554,7 +654,7 @@ fn blocked_by_other_playlist_ignores_the_collection_itself() {
 #[test]
 fn artist_credit_click_navigates_to_the_profile() {
     let _guard = menu::lock_for_tests();
-    let mut state = rich_state();
+    let state = rich_state();
     let tracks = vec![rich_track()];
     let rect = Rect::new(100.0, 100.0, 766.0, 54.0);
     let opts = TrackListOpts {
@@ -563,7 +663,7 @@ fn artist_credit_click_navigates_to_the_profile() {
     };
     let mut sim = Sim::new();
     let mut draw = |ui: &mut Ui, actions: &mut Vec<Action>| {
-        crate::screens::track_list::track_list(ui, &mut state, actions, rect, &tracks, &opts);
+        crate::screens::track_list::track_list(ui, &state, actions, rect, &tracks, &opts);
         menu::layer(ui, actions);
     };
     sim.step(&mut draw); // hover / establish ids

@@ -161,7 +161,11 @@ driver accepts":
   clamped into `minImageExtent..=maxImageExtent` / a fixed `currentExtent` on both
   creation and recreation. `OutOfDate`/`SurfaceLost` recreate the swapchain and
   drop the frame; `DeviceLost` is reported as an error (there is no device
-  recreation path — the app requires a restart).
+  recreation path — the app requires a restart). `main.rs` recognises it
+  (`gfx::is_device_lost`), logs it once and exits the event loop instead of
+  retrying every frame; on that path the renderer is leaked rather than dropped,
+  because vulkano's future/swapchain drops unwrap waits on the device and panic
+  once it is lost.
 * **Synchronization & lifetime.** Three frames in flight via one `GpuFuture`
   chain; substituted buffers are retired by frame number and only freed after the
   fence signals; `wait_idle` runs before resize/drop (and in `Drop`), so no object

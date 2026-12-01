@@ -16,11 +16,20 @@
 //! }
 //! ```
 //!
-//! [`WindowState::load`]/[`WindowState::save`] read and write **exactly** that
-//! shape, so an existing installation keeps its remembered window. Sizes are
-//! stored in logical pixels (the unit the old window config and the UI layout
-//! use); they are converted through the window's scale factor in
-//! [`restore`]/[`track`].
+//! [`WindowState::load`]/[`WindowState::save`] read and write that shape, so an
+//! existing installation keeps its remembered window. Sizes are stored in
+//! logical pixels (the unit the old window config and the UI layout use); they
+//! are converted through the window's scale factor in [`restore`]/[`track`].
+//!
+//! Two keys are added to the object, `physical_x`/`physical_y`: the outer
+//! position in *physical* pixels. On Windows and X11 the desktop's coordinate
+//! space is physical, so only that pair names the same spot again when the
+//! monitors have different scale factors — the logical `x`/`y` were divided by
+//! the scale of whichever monitor the window was on, and are multiplied back
+//! by the scale of whichever monitor the new window starts on. Readers that do
+//! not know the keys (the old plugin, older Rift builds) ignore them and keep
+//! using `x`/`y`; a file without them restores exactly as before. See
+//! [`restore_target`].
 //!
 //! Integration for `main.rs` (the Lead owns that file):
 //!
@@ -46,7 +55,7 @@
 
 use std::path::{Path, PathBuf};
 
-use winit::dpi::{LogicalPosition, LogicalSize};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition};
 use winit::window::Window;
 
 /// The window label the old plugin used (the legacy config had one window,
@@ -99,6 +108,11 @@ pub struct WindowState {
     /// (multi-monitor setups, window partly above/left of the primary display).
     pub x: i32,
     pub y: i32,
+    /// Outer position in physical pixels, when one has been recorded: `None`
+    /// for a file written before the pair existed and on platforms that do not
+    /// report a window position (Wayland). See [`restore_target`] for when it
+    /// is preferred over `x`/`y`.
+    pub physical: Option<(i32, i32)>,
     pub maximized: bool,
 }
 
@@ -109,6 +123,7 @@ impl Default for WindowState {
             height: DEFAULT_HEIGHT,
             x: 0,
             y: 0,
+            physical: None,
             maximized: false,
         }
     }
@@ -197,6 +212,10 @@ impl WindowState {
         window.insert("y".into(), serde_json::json!(self.y));
         window.insert("prev_x".into(), serde_json::json!(self.x));
         window.insert("prev_y".into(), serde_json::json!(self.y));
+        if let Some((x, y)) = self.physical {
+            window.insert("physical_x".into(), serde_json::json!(x));
+            window.insert("physical_y".into(), serde_json::json!(y));
+        }
         window.insert("maximized".into(), serde_json::json!(self.maximized));
         window.insert("visible".into(), serde_json::json!(true));
         window.insert("decorated".into(), serde_json::json!(false));
@@ -226,8 +245,12 @@ pub fn restore(window: &Window, state: &WindowState) {
     // platforms reject it before the window is mapped). The default geometry is
     // already in place, so the result is deliberately ignored.
     let _ = window.request_inner_size(LogicalSize::new(width as f64, height as f64));
-    if let Some((x, y)) = restored_position(window, state) {
-        window.set_outer_position(LogicalPosition::new(x, y));
+    match restored_position(window, state) {
+        Some(Placement::Logical(x, y)) => window.set_outer_position(LogicalPosition::new(x, y)),
+        Some(Placement::Physical(x, y)) => {
+            window.set_outer_position(PhysicalPosition::new(x, y));
+        }
+        None => {}
     }
     if state.maximized {
         window.set_maximized(true);
@@ -242,20 +265,58 @@ pub fn restore(window: &Window, state: &WindowState) {
 /// the window to be visible.
 const MIN_VISIBLE_EXTENT: f64 = 48.0;
 
-/// The position [`restore`] should use, in logical pixels.
+/// A window position together with the unit it is expressed in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Placement {
+    /// Logical pixels; winit scales them by the window's *current* factor.
+    Logical(f64, f64),
+    /// Physical pixels in the desktop's coordinate space.
+    Physical(i32, i32),
+}
+
+/// Whether the desktop's global coordinate space is in logical units.
+///
+/// macOS positions windows in points: one space shared by every display, with
+/// the per-display scale applied underneath. Windows and X11 use physical
+/// pixels for the virtual desktop instead.
+const DESKTOP_SPACE_IS_LOGICAL: bool = cfg!(target_os = "macos");
+
+/// The remembered position, in the unit that names the same spot again.
+///
+/// Where the desktop is laid out in physical pixels (Windows, X11) only the
+/// recorded physical pair is stable across monitors with different scale
+/// factors: a window at physical `x = 2700` on a 150 % monitor was saved as
+/// logical `1800`, and a new window that starts on the 100 % primary turns that
+/// back into physical `1800` — the wrong monitor. Where the desktop is laid out
+/// in logical units (macOS) it is the other way round, so `x`/`y` are used
+/// there. A file with no physical pair falls back to `x`/`y` everywhere, which
+/// is exactly the pre-existing behaviour.
+fn restore_target(state: &WindowState, desktop_space_is_logical: bool) -> Placement {
+    match state.physical {
+        Some((x, y)) if !desktop_space_is_logical => Placement::Physical(x, y),
+        _ => Placement::Logical(f64::from(state.x), f64::from(state.y)),
+    }
+}
+
+/// The position [`restore`] should use.
 ///
 /// `Some` keeps the remembered position when it is still reachable (or when the
 /// platform exposes no monitor information to judge it against); `None` means no
 /// fallback monitor could be found either, so the caller should leave the window
 /// where the OS put it.
-fn restored_position(window: &Window, state: &WindowState) -> Option<(f64, f64)> {
-    let saved = (f64::from(state.x), f64::from(state.y));
+fn restored_position(window: &Window, state: &WindowState) -> Option<Placement> {
+    let target = restore_target(state, DESKTOP_SPACE_IS_LOGICAL);
     let scale = window.scale_factor();
+    // Validate the physical rectangle the placement will actually produce:
     // `set_outer_position(LogicalPosition)` multiplies by the window's current
-    // scale factor, so validate the physical rectangle it will actually produce.
+    // scale factor, a physical position is used as is.
+    let (physical_x, physical_y) = match target {
+        Placement::Logical(x, y) => (x * scale, y * scale),
+        Placement::Physical(x, y) => (f64::from(x), f64::from(y)),
+    };
     let candidate = (
-        saved.0 * scale,
-        saved.1 * scale,
+        physical_x,
+        physical_y,
         f64::from(state.width) * scale,
         f64::from(state.height) * scale,
     );
@@ -275,7 +336,7 @@ fn restored_position(window: &Window, state: &WindowState) -> Option<(f64, f64)>
     if monitors.is_empty() || rect_has_visible_area(candidate, &monitors) {
         // No monitor list (headless/odd platform): trust the saved value rather
         // than silently moving every window on that platform.
-        return Some(saved);
+        return Some(target);
     }
     tracing::warn!(
         "remembered window position ({}, {}) is not on any monitor; centring instead",
@@ -289,7 +350,7 @@ fn restored_position(window: &Window, state: &WindowState) -> Option<(f64, f64)>
     let size = monitor.size();
     let x = f64::from(position.x) + (f64::from(size.width) - candidate.2) / 2.0;
     let y = f64::from(position.y) + (f64::from(size.height) - candidate.3) / 2.0;
-    Some((x / scale, y / scale))
+    Some(Placement::Logical(x / scale, y / scale))
 }
 
 /// Whether `window` (`x, y, width, height`, physical px) overlaps at least one
@@ -330,6 +391,9 @@ pub fn track(window: &Window, state: &mut WindowState) {
     }
 
     if let Ok(position) = window.outer_position() {
+        // Both units are recorded: which one names the same spot next launch
+        // depends on the platform (see `restore_target`).
+        state.physical = Some((position.x, position.y));
         let position = position.to_logical::<i32>(scale);
         state.x = position.x;
         state.y = position.y;
@@ -428,12 +492,21 @@ fn parse_document(document: &serde_json::Value) -> Option<WindowState> {
         .get("maximized")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    // The physical pair is only meaningful as a pair; one stray key is ignored.
+    let coordinate = |key: &str| {
+        window
+            .get(key)
+            .and_then(serde_json::Value::as_i64)
+            .map(clamp_coordinate)
+    };
+    let physical = coordinate("physical_x").zip(coordinate("physical_y"));
 
     Some(WindowState {
         width,
         height,
         x,
         y,
+        physical,
         maximized,
     })
 }
@@ -452,7 +525,14 @@ fn clamp_coordinate(value: i64) -> i32 {
 
 /// Write via a uniquely named sibling temp file + rename, so a crash cannot
 /// truncate the remembered state.
+///
+/// The temp file is flushed to the device before the rename publishes it: the
+/// rename is atomic against a torn write, but not against the page cache, and a
+/// power loss right after it could otherwise leave an empty file under the real
+/// name. This runs once, at exit, so the extra `fsync` costs nothing that
+/// matters.
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -463,7 +543,12 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         .unwrap_or_else(|| FILE_NAME.to_string());
     let unique = NEXT.fetch_add(1, Ordering::Relaxed);
     let temp = dir.join(format!(".{name}.{}-{unique}.tmp", std::process::id()));
-    let result = std::fs::write(&temp, bytes).and_then(|()| std::fs::rename(&temp, path));
+    let result = std::fs::File::create(&temp)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temp, path));
     if result.is_err() {
         // Never leave scratch next to the user's data after a failed save.
         let _ = std::fs::remove_file(&temp);
@@ -509,6 +594,7 @@ mod tests {
             height: 740,
             x: 2552,
             y: -8,
+            physical: Some((3828, -12)),
             maximized: true,
         }
     }
@@ -581,9 +667,74 @@ mod tests {
                 height: 740,
                 x: 2552,
                 y: -8,
+                physical: None,
                 maximized: true,
             })
         );
+    }
+
+    /// The physical pair is written next to the legacy keys, survives a round
+    /// trip, and is only read as a pair.
+    #[test]
+    fn the_physical_position_is_saved_beside_the_legacy_keys() {
+        let dir = TempDir::new("physical");
+        state().save(dir.path());
+        let body = std::fs::read_to_string(dir.path().join(FILE_NAME)).expect("read saved state");
+        let document: serde_json::Value = serde_json::from_str(&body).expect("valid JSON");
+        let window = document.get(WINDOW_LABEL).expect("the main window object");
+        assert_eq!(window["physical_x"], 3828);
+        assert_eq!(window["physical_y"], -12);
+        assert_eq!(window["x"], 2552, "the logical pair is still written");
+        assert_eq!(
+            WindowState::load(dir.path()).and_then(|state| state.physical),
+            Some((3828, -12))
+        );
+
+        // A state with no recorded physical position writes neither key.
+        let logical_only = WindowState {
+            physical: None,
+            ..state()
+        };
+        let document = logical_only.document();
+        assert!(document[WINDOW_LABEL].get("physical_x").is_none());
+
+        // Half a pair is not a position.
+        std::fs::write(
+            dir.path().join(FILE_NAME),
+            r#"{"main": {"width": 1160, "height": 740, "x": 1, "y": 2, "physical_x": 99}}"#,
+        )
+        .expect("seed file");
+        assert_eq!(
+            WindowState::load(dir.path()).and_then(|state| state.physical),
+            None
+        );
+    }
+
+    /// On a desktop laid out in physical pixels the recorded physical position
+    /// is the one that names the same spot again (mixed-DPI monitors); on one
+    /// laid out in logical units, and for files without the pair, it is `x`/`y`.
+    #[test]
+    fn the_restore_unit_follows_the_desktop_coordinate_space() {
+        let saved = state();
+        assert_eq!(
+            restore_target(&saved, false),
+            Placement::Physical(3828, -12)
+        );
+        assert_eq!(
+            restore_target(&saved, true),
+            Placement::Logical(2552.0, -8.0)
+        );
+        let legacy = WindowState {
+            physical: None,
+            ..saved
+        };
+        for desktop_space_is_logical in [false, true] {
+            assert_eq!(
+                restore_target(&legacy, desktop_space_is_logical),
+                Placement::Logical(2552.0, -8.0),
+                "a file without the pair restores as before"
+            );
+        }
     }
 
     /// A document keyed by a different window label still loads (the plugin was

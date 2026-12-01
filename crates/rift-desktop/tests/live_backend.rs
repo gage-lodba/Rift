@@ -224,6 +224,7 @@ fn kind(event: &ControllerEvent) -> &'static str {
         ControllerEvent::ArtistSongs { .. } => "ArtistSongs",
         ControllerEvent::AlbumPage { .. } => "AlbumPage",
         ControllerEvent::UpdateStatus(_) => "UpdateStatus",
+        ControllerEvent::UpdateCheckFailed => "UpdateCheckFailed",
         ControllerEvent::Cover(_) => "Cover",
         ControllerEvent::CoverFailed(_) => "CoverFailed",
         ControllerEvent::OpenArtist(_) => "OpenArtist",

@@ -31,6 +31,7 @@ use std::ffi::c_void;
 use rift_types::{PlaybackState, Track};
 use souvlaki::{
     MediaControlEvent, MediaControls, MediaMetadata, MediaPlayback, MediaPosition, PlatformConfig,
+    SeekDirection,
 };
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tracing::{debug, warn};
@@ -223,15 +224,54 @@ fn event_target(slot: &BackendSlot) -> Option<Arc<BackendInner>> {
     slot.get().and_then(Weak::upgrade)
 }
 
+/// How far an OS "seek forward/backward" without an amount moves (the
+/// fast-forward / rewind buttons of a media overlay or a headset).
+const OS_SEEK_STEP_SECS: f64 = 10.0;
+
+/// The seek an OS media event asks for, if it is one.
+///
+/// The session advertises seeking on every platform (MPRIS reports `CanSeek`,
+/// so desktop media widgets draw a draggable bar), which makes these requests
+/// part of the contract rather than optional extras: ignoring them left a
+/// seek bar in the OS that moved and did nothing.
+fn seek_request(event: &MediaControlEvent) -> Option<player::SeekTo> {
+    let signed = |direction: SeekDirection, secs: f64| match direction {
+        SeekDirection::Forward => secs,
+        SeekDirection::Backward => -secs,
+    };
+    match *event {
+        MediaControlEvent::SetPosition(MediaPosition(at)) => {
+            Some(player::SeekTo::Absolute(at.as_secs_f64()))
+        }
+        MediaControlEvent::SeekBy(direction, amount) => Some(player::SeekTo::Relative(signed(
+            direction,
+            amount.as_secs_f64(),
+        ))),
+        MediaControlEvent::Seek(direction) => Some(player::SeekTo::Relative(signed(
+            direction,
+            OS_SEEK_STEP_SECS,
+        ))),
+        _ => None,
+    }
+}
+
 /// Translate one OS media-key event into the corresponding player action.
 ///
-/// Only the actions the old backend handled are handled; anything else
-/// (seek, fast-forward, absolute positioning) is ignored exactly as before.
+/// Transport and seek requests are handled; volume, shuffle, open-URI, raise
+/// and quit are not offered by this app and are ignored. `Toggle` flips the
+/// transport; the discrete `Play`/`Pause` are idempotent.
 fn handle_event(inner: &Arc<BackendInner>, event: MediaControlEvent) {
+    if let Some(to) = seek_request(&event) {
+        player::seek(inner, to);
+        return;
+    }
     match event {
-        MediaControlEvent::Toggle | MediaControlEvent::Play | MediaControlEvent::Pause => {
-            player::toggle_playback(inner);
-        }
+        MediaControlEvent::Toggle => player::toggle_playback(inner),
+        // Discrete Play/Pause are requests for a state, not a flip: a `Pause`
+        // that arrives while already paused (ear-detect, `playerctl pause`, a
+        // phone call) must stay silent.
+        MediaControlEvent::Play => player::transport(inner, player::TransportIntent::Play),
+        MediaControlEvent::Pause => player::transport(inner, player::TransportIntent::Pause),
         MediaControlEvent::Next => player::play_next(inner, true),
         MediaControlEvent::Previous => player::play_prev(inner),
         MediaControlEvent::Stop => player::stop(inner),
@@ -261,6 +301,51 @@ mod tests {
         handle.set_track(&track, 10.0);
         handle.set_state(PlaybackState::Playing, 1.0);
         handle.shutdown();
+    }
+
+    /// Every OS seek request maps to a seek; the transport events do not.
+    #[test]
+    fn os_seek_events_become_seek_requests() {
+        use player::SeekTo;
+
+        assert_eq!(
+            seek_request(&MediaControlEvent::SetPosition(MediaPosition(
+                Duration::from_secs(42)
+            ))),
+            Some(SeekTo::Absolute(42.0))
+        );
+        assert_eq!(
+            seek_request(&MediaControlEvent::SeekBy(
+                SeekDirection::Forward,
+                Duration::from_millis(2500)
+            )),
+            Some(SeekTo::Relative(2.5))
+        );
+        assert_eq!(
+            seek_request(&MediaControlEvent::SeekBy(
+                SeekDirection::Backward,
+                Duration::from_secs(5)
+            )),
+            Some(SeekTo::Relative(-5.0))
+        );
+        assert_eq!(
+            seek_request(&MediaControlEvent::Seek(SeekDirection::Forward)),
+            Some(SeekTo::Relative(OS_SEEK_STEP_SECS))
+        );
+        assert_eq!(
+            seek_request(&MediaControlEvent::Seek(SeekDirection::Backward)),
+            Some(SeekTo::Relative(-OS_SEEK_STEP_SECS))
+        );
+        for transport in [
+            MediaControlEvent::Play,
+            MediaControlEvent::Pause,
+            MediaControlEvent::Toggle,
+            MediaControlEvent::Next,
+            MediaControlEvent::Previous,
+            MediaControlEvent::Stop,
+        ] {
+            assert_eq!(seek_request(&transport), None);
+        }
     }
 
     /// The weak slot is how the media thread reaches the backend. A slot that

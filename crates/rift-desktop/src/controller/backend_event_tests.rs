@@ -71,8 +71,8 @@ fn every_backend_event_maps_one_to_one() {
     let mapped = controller.absorb_backend_event(BackendEvent::Downloads(downloads.clone()));
     assert!(matches!(mapped, ControllerEvent::Downloads(d) if d == downloads));
 
-    // Per-chunk progress updates the mirror and is forwarded as a
-    // lightweight event (no whole-state clone).
+    // Per-chunk progress is forwarded as a lightweight event (no whole-state
+    // clone, and no controller-side mirror).
     let mapped = controller.absorb_backend_event(BackendEvent::DownloadProgress {
         id: "t1".into(),
         permille: 420,
@@ -84,7 +84,6 @@ fn every_backend_event_maps_one_to_one() {
         ),
         "download progress is forwarded as id + permille"
     );
-    assert_eq!(controller.downloads.progress.get("t1"), Some(&420));
 
     let mapped = controller.absorb_backend_event(BackendEvent::Error("boom".into()));
     assert!(matches!(mapped, ControllerEvent::Error(m) if m == "boom"));

@@ -87,7 +87,6 @@ pub struct GlyphAtlas {
     /// Statistics used by tests and the debug overlay.
     allocations: u64,
     rebuilds: u32,
-    skipped: u64,
 }
 
 impl GlyphAtlas {
@@ -104,7 +103,6 @@ impl GlyphAtlas {
             growth_pending: false,
             allocations: 0,
             rebuilds: 0,
-            skipped: 0,
         }
     }
 
@@ -141,10 +139,6 @@ impl GlyphAtlas {
         self.rebuilds
     }
 
-    pub fn skipped(&self) -> u64 {
-        self.skipped
-    }
-
     /// Take the dirty region for an upload. Returns `None` when nothing changed
     /// since the last call.
     pub fn take_dirty(&mut self) -> Option<IRect> {
@@ -154,11 +148,6 @@ impl GlyphAtlas {
     /// The dirty region without clearing it.
     pub fn dirty(&self) -> Option<IRect> {
         self.dirty
-    }
-
-    /// Reserved for the frame-boundary growth path in [`Fonts`](super::Fonts).
-    pub fn request_growth(&mut self) {
-        self.growth_pending = true;
     }
 
     /// Rebuild the atlas one size step larger. All cached UVs become invalid;
@@ -278,13 +267,22 @@ impl GlyphAtlas {
         (actual, out)
     }
 
-    /// Blit a whole RGBA8 white-coverage image (used by tests/tools).
-    pub fn clear(&mut self) {
+    /// Throw every glyph away and start packing again at the current size.
+    ///
+    /// This is the eviction policy for an atlas that is full at [`MAX_SIZE`]:
+    /// the shelf packer cannot free individual slots, so the whole image is
+    /// emptied and the glyphs still in use are rasterised again on demand. All
+    /// cached UVs become invalid; the caller must drop its slot cache. The
+    /// whole image is marked dirty, so the renderer receives one full upload.
+    pub fn reset(&mut self) {
         self.data.fill(0);
         self.shelf_y = 0;
         self.shelf_height = 0;
         self.shelf_x = 0;
         self.dirty = Some(IRect::new(0, 0, self.width, self.height));
+        self.generation += 1;
+        self.growth_pending = false;
+        self.rebuilds += 1;
     }
 }
 

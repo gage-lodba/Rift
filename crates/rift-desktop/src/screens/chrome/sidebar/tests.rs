@@ -1421,6 +1421,39 @@ fn sidebar_drift_click_releases_in_place_and_navigates() {
     );
 }
 
+/// The same holds for a press in the *lower* part of the row: the slot under
+/// the pointer is the row it is on, not the next one. (Rounding to the nearest
+/// slot boundary used to turn this into `MovePlaylist { 0, 1 }` and swallow the
+/// navigation.)
+#[test]
+fn sidebar_drift_click_low_on_a_row_still_navigates() {
+    let _guard = lock_for_flows();
+    let mut state = base_state();
+    let mut sim = Sim::new();
+    let mut draw = |ui: &mut Ui, actions: &mut Vec<Action>| {
+        sidebar(ui, &mut state, actions, SIDEBAR_RECT);
+    };
+    let center = playlist_center(0);
+    // 12 px below the centre of a 38 px row: well inside its lower half.
+    let origin = (center.0, center.1 + 12.0);
+    let drifted = (origin.0 + 3.0, origin.1 + 2.0);
+    let mut actions = sim.press(origin, &mut draw);
+    actions.extend(sim.move_to(drifted, &mut draw));
+    actions.extend(sim.release(drifted, &mut draw));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, Action::MovePlaylist { .. })),
+        "a release on the origin row does not reorder: {actions:?}"
+    );
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Navigate(View::Playlist(id)) if id == "preview-pl-1")),
+        "and it still opens the playlist: {actions:?}"
+    );
+}
+
 /// While the post-drop springs are still settling the rows paint normally but
 /// are not interactive: a click during the glide is swallowed, and the same
 /// click navigates once the rows have arrived at their slots.

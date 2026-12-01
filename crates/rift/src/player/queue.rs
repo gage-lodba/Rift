@@ -1,7 +1,7 @@
 //! Pure queue mutations (remove / append / insert-next / move) plus their
 //! outcome enums. Kept side-effect-free so the index bookkeeping is testable.
 
-use rift_types::Track;
+use rift_types::{PlaybackState, Track};
 
 use super::state::PlayerCore;
 
@@ -11,8 +11,12 @@ pub enum RemoveOutcome {
     None,
     /// Queue changed but playback didn't; just re-broadcast.
     EmitOnly,
-    /// The playing track was removed; start the one that took its slot.
+    /// The current track was removed while playing/loading; start the one that
+    /// took its slot.
     PlayIndex(usize),
+    /// The current track was removed while paused/stopped; the one that took
+    /// its slot becomes current, silently (stop any paused audio, announce it).
+    SelectIndex(usize),
     /// The playing track was the last one; stop.
     Stop,
 }
@@ -43,14 +47,14 @@ fn remap_history(core: &mut PlayerCore, map: impl Fn(usize) -> Option<usize>) {
     }
     // `pick_prev` reads `history[cursor]` without a bounds check, so an empty
     // history must leave the cursor at zero and a non-empty one must keep it in
-    // range. The clamp is reachable, not decoration: a crossfade prefetch leaves
-    // the cursor naming the track it *reserved* while another one is still
-    // playing, so removing that reserved track is an ordinary edit that drops
-    // the cursor's entry and never re-seeds it (`play_index` re-anchors only the
-    // path that replaces the playing track, and only under shuffle). Without the
-    // clamp the cursor would sit one past the end — `pick_prev` happens to
-    // decrement before indexing, so it does not panic today, but the invariant
-    // the rest of the cycle code assumes would be false.
+    // range. The clamp is reachable, not decoration: removing the track the
+    // cursor names is an ordinary edit that drops the cursor's entry, and only
+    // the path that replaces the *playing* track re-seeds it (`play_index`,
+    // and only under shuffle). The cursor can name another track after a
+    // crossfade target failed to decode (that pick stays reserved on purpose).
+    // Without the clamp the cursor would sit one past the end — `pick_prev`
+    // happens to decrement before indexing, so it does not panic today, but the
+    // invariant the rest of the cycle code assumes would be false.
     core.shuffle_cursor = if remapped.is_empty() {
         0
     } else {
@@ -65,6 +69,13 @@ pub fn remove_from_queue(core: &mut PlayerCore, index: usize) -> RemoveOutcome {
     if index >= core.queue.len() {
         return RemoveOutcome::None;
     }
+    // Indices are about to shift, so a crossfade pick prefetched before the
+    // removal would point at (and play as) the wrong track: drop it — the
+    // crossfade commit and pick_next both treat a cleared pick as "draw
+    // normally". Released *before* the edit, while its history entry still
+    // carries the index it was reserved under, so the pick returns to the
+    // cycle instead of counting as played.
+    super::nav::release_pending_pick(core);
     core.queue.remove(index);
     // Every surviving history entry follows the queue's shift down; the removed
     // track leaves the played set with the queue (it can't come back into the
@@ -79,10 +90,6 @@ pub fn remove_from_queue(core: &mut PlayerCore, index: usize) -> RemoveOutcome {
             Some(i - 1)
         }
     });
-    // Indices shifted, so a crossfade pick prefetched before the removal now
-    // points at (and would play as) the wrong track. Drop it; the crossfade
-    // commit and pick_next both treat a cleared pick as "draw normally".
-    core.pending_next = None;
     match core.current {
         // A track before the current one went away: current shifts down by one,
         // and the history entry that named it — the cursor's — followed it.
@@ -107,7 +114,24 @@ pub fn remove_from_queue(core: &mut PlayerCore, index: usize) -> RemoveOutcome {
             } else {
                 let replacement = cur.min(core.queue.len() - 1);
                 core.current = Some(replacement);
-                RemoveOutcome::PlayIndex(replacement)
+                // Removing a row is not a request for sound. Only a transport
+                // that was playing (or about to) carries on with the
+                // replacement; a paused/stopped one stays silent and merely
+                // points at it.
+                match core.state {
+                    PlaybackState::Playing | PlaybackState::Loading => {
+                        RemoveOutcome::PlayIndex(replacement)
+                    }
+                    PlaybackState::Paused | PlaybackState::Stopped => {
+                        // Nothing will run `play_index` for this one, so the
+                        // anchor it would have done happens here: the track
+                        // that is now current has to be in the played set, or
+                        // Next could draw it — "skipping" from a track to
+                        // itself.
+                        super::nav::anchor_playing(core, replacement);
+                        RemoveOutcome::SelectIndex(replacement)
+                    }
+                }
             }
         }
         // Removal was after the current track: its index is unchanged.
@@ -124,7 +148,9 @@ pub enum AddOutcome {
     PlayIndex(usize),
 }
 
-/// Drop ids already present in the queue so adds stay idempotent.
+/// Drop ids already present in the queue: the queue never holds a track twice.
+/// (For "Play next" with something playing, an already-queued track is moved
+/// rather than dropped; see [`insert_next`].)
 fn dedupe_new(core: &PlayerCore, tracks: Vec<Track>) -> Vec<Track> {
     tracks
         .into_iter()
@@ -148,40 +174,79 @@ pub fn append_tracks(core: &mut PlayerCore, tracks: Vec<Track>) -> AddOutcome {
     }
 }
 
-/// Insert `tracks` immediately after the current track so they play next. Queue
-/// indices after the insertion point shift, so the shuffle history is carried
-/// through the same shift: the entries still name the tracks that played, and
-/// the inserted tracks simply join the not-yet-played pool. If nothing is
-/// playing, behaves like [`append_tracks`] and starts the first one.
+/// Put `tracks` immediately after the current track, in the order given, so
+/// they play next.
+///
+/// A track that is not in the queue yet is inserted there. One that already is
+/// gets **moved** there — "Play next" on a track sitting forty rows down used to
+/// do nothing at all, because an already-queued id was simply dropped; the
+/// queue still never holds a track twice. The playing track itself stays put.
+///
+/// Queue indices shift, so the shuffle history is carried through each shift:
+/// the entries still name the tracks that played, an inserted track joins the
+/// not-yet-played pool, and a moved one keeps whichever status it had. If
+/// nothing is playing, behaves like [`append_tracks`] and starts the first new
+/// track.
 pub fn insert_next(core: &mut PlayerCore, tracks: Vec<Track>) -> AddOutcome {
-    let new = dedupe_new(core, tracks);
-    if new.is_empty() {
-        return AddOutcome::EmitOnly;
-    }
-    let inserted = new.len();
-    if let Some(cur) = core.current {
-        // `current` is a live index in every state the command layer leaves
-        // behind, but it is not re-validated against the queue here: a
-        // concurrent `play_tracks` replaces the queue and bumps `current` a
-        // moment later, so clamp the insertion point rather than panic in
-        // `splice` on an out-of-range start.
-        let at = cur.saturating_add(1).min(core.queue.len());
-        core.queue.splice(at..at, new);
-        // Indices past the insertion point moved, so a prefetched crossfade
-        // pick would now point at the wrong track. Drop it (the crossfade
-        // commit and pick_next both treat a cleared pick as "draw normally").
-        core.pending_next = None;
-        // Inserted after `cur`, so the cursor's own entry is untouched;
-        // everything past it moves with its track.
-        remap_history(core, |i| Some(if i > cur { i + inserted } else { i }));
-        AddOutcome::EmitOnly
-    } else {
+    if core.current.is_none() {
+        let new = dedupe_new(core, tracks);
+        if new.is_empty() {
+            return AddOutcome::EmitOnly;
+        }
+        let inserted = new.len();
         core.queue.splice(0..0, new);
         // Nothing was playing, so the whole queue — and the history with it
         // — shifted down by the insert.
         remap_history(core, |i| Some(i + inserted));
-        AddOutcome::PlayIndex(0)
+        return AddOutcome::PlayIndex(0);
     }
+    // Indices behind the playing track are about to move, so a prefetched
+    // crossfade pick would point at the wrong track. Release it first (see
+    // `remove_from_queue`); "Play next" also means these tracks, not the
+    // reserved one, are what should follow.
+    super::nav::release_pending_pick(core);
+    // How many of the requested tracks already sit right behind the playing one.
+    let mut placed = 0usize;
+    for track in tracks {
+        // Read again every time: moving a track from in front of the playing
+        // one shifts the playing one down.
+        let Some(cur) = core.current else { break };
+        match core.queue.iter().position(|queued| queued.id == track.id) {
+            // The playing track itself, or a track this same request has
+            // already placed (the request named it twice).
+            Some(from) if from >= cur && from <= cur.saturating_add(placed) => {}
+            Some(from) => {
+                // Taking a track out from in front of the playing one moves
+                // the playing one, and the block behind it, down a slot — so
+                // the free slot behind the block is one lower as well.
+                let to = if from < cur {
+                    cur + placed
+                } else {
+                    cur + 1 + placed
+                };
+                // `from == to` (already exactly in place) is a no-op there.
+                move_in_queue(core, from, to);
+                placed += 1;
+            }
+            None => {
+                // `current` is a live index in every state the command layer
+                // leaves behind, but it is not re-validated against the queue
+                // here: a concurrent `play_tracks` replaces the queue and bumps
+                // `current` a moment later, so clamp the insertion point rather
+                // than panic on an out-of-range index.
+                let at = cur
+                    .saturating_add(1)
+                    .saturating_add(placed)
+                    .min(core.queue.len());
+                core.queue.insert(at, track);
+                // Behind the playing track, so the cursor's own entry is
+                // untouched; everything from the slot on moves with its track.
+                remap_history(core, |i| Some(if i >= at { i + 1 } else { i }));
+                placed += 1;
+            }
+        }
+    }
+    AddOutcome::EmitOnly
 }
 
 /// Move the track at `from` to `to`, keeping the currently-playing track under
@@ -198,15 +263,15 @@ pub fn move_in_queue(core: &mut PlayerCore, from: usize, to: usize) -> bool {
         .current
         .and_then(|c| core.queue.get(c))
         .map(|t| t.id.clone());
+    // Indices are about to shift, so a crossfade pick prefetched before the
+    // move would point at (and play as) the wrong track. Release it first (see
+    // `remove_from_queue`).
+    super::nav::release_pending_pick(core);
     let track = core.queue.remove(from);
     core.queue.insert(to, track);
     if let Some(id) = playing_id {
         core.current = core.queue.iter().position(|t| t.id == id);
     }
-    // Indices shifted, so a crossfade pick prefetched before the move now points
-    // at (and would play as) the wrong track. Drop it (the crossfade commit and
-    // pick_next both treat a cleared pick as "draw normally").
-    core.pending_next = None;
     // Nothing is dropped here, so the cursor keeps its position in the list and
     // still names the playing track.
     remap_history(core, |i| {

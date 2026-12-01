@@ -63,7 +63,14 @@ fn looks_like_video_title(title: &str) -> bool {
         "official 4k video",
         "video clip",
     ];
-    MARKERS.iter().any(|m| t.contains(m))
+    MARKERS.iter().any(|marker| {
+        // A marker that runs on into "game" is a video-*game* title ("Official
+        // Video Game Soundtrack", "Music Video Game Theme"): real audio, not a
+        // video upload. Every occurrence is checked, so a title carrying both
+        // ("Video Game OST (Official Video)") is still flagged.
+        t.match_indices(marker)
+            .any(|(at, _)| !t[at + marker.len()..].trim_start().starts_with("game"))
+    })
 }
 
 /// Keep only audio tracks: the title-marker net for the **innertube** call
@@ -126,6 +133,8 @@ mod tests {
             "Song Title (Lyric Video)",    // lyric videos are audio-leaning
             "Song Title (Visualizer)",
             "Plain Song Title",
+            "Hero's Theme (Official Video Game Soundtrack)", // a game OST, not a video
+            "Boss Battle - Music Video Games Edition",
         ] {
             assert!(!looks_like_video_title(t), "should keep: {t}");
         }
@@ -152,6 +161,10 @@ mod tests {
     #[test]
     fn is_audio_track_drops_marker_titles() {
         assert!(!is_audio_track(&track("Song Title (Official Video)")));
+        assert!(
+            !is_audio_track(&track("Video Game OST (Official Video)")),
+            "a real video marker still wins when a game phrase is also present"
+        );
         assert!(!is_audio_track(&track("SONG TITLE [MUSIC VIDEO]")));
         assert!(is_audio_track(&track("Video Games")));
     }

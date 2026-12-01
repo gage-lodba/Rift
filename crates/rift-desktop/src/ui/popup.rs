@@ -466,7 +466,10 @@ pub(crate) fn draw_pending_tooltip(ui: &mut Ui) {
     let theme = ui.theme().clone();
     let style = TextStyle::new(12.0, Weight::Regular, theme.text);
     let max_w = 320.0;
-    let size = ui.measure_text_wrapped(&pending.text, &style, max_w);
+    // Measure at the width the text is drawn at (the box minus its 10 px side
+    // padding). Measuring at the full box width let a 300–320 px line count as
+    // one line and then wrap to two when drawn, spilling out of the box.
+    let size = ui.measure_text_wrapped(&pending.text, &style, max_w - 20.0);
     let w = (size.w + 20.0).min(max_w).max(24.0);
     let h = size.h + 12.0;
     let vp = ui.viewport();

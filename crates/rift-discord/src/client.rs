@@ -31,6 +31,16 @@ const SOCKET_COUNT: u32 = 10;
 /// from spinning forever; 8 is far more than a healthy client interleaves.
 const MAX_SKIPPED_FRAMES: usize = 8;
 
+/// Maximum control frames (`PING`, `PONG`, unknown opcodes) read while waiting
+/// for one `FRAME`.
+///
+/// [`MAX_SKIPPED_FRAMES`] only counts `FRAME`s carrying another nonce; without
+/// a bound of its own this loop let a peer that streams keepalives (or junk
+/// opcodes) hold the reader forever — every frame arrives inside the socket
+/// deadline, so the deadline never fires. A healthy client sends at most the
+/// odd `PING` between replies.
+const MAX_CONTROL_FRAMES: usize = 32;
+
 /// Read and write deadline applied to the Unix IPC socket.
 ///
 /// The Discord socket is a blocking stream, so a peer that accepts the
@@ -217,14 +227,21 @@ impl Client {
 /// * turns `CLOSE` into an [`Error::Protocol`] naming Discord's close payload so
 ///   the caller reconnects instead of retrying on a dead socket,
 /// * skips opcodes it does not know, with a debug log, rather than failing.
+///
+/// Only a `FRAME`'s body has to be JSON. A control frame's body is passed along
+/// (`PING`) or dropped (`PONG`, unknown opcodes) as bytes, and a `CLOSE` whose
+/// body cannot be decoded is still a close: none of them may end a healthy
+/// session because of what their payload looks like.
 fn next_frame(transport: &mut (impl std::io::Read + std::io::Write)) -> Result<Value, Error> {
-    loop {
-        let (opcode, payload) = frame::read(transport)?;
+    for _ in 0..=MAX_CONTROL_FRAMES {
+        let frame = frame::read(transport)?;
+        let opcode = frame.opcode;
         if opcode == Opcode::Frame as u32 {
-            return Ok(payload);
+            return frame.json();
         }
         if opcode == Opcode::Ping as u32 {
-            frame::write(transport, Opcode::Pong, &payload)?;
+            // The same bytes back, not a re-encoding of them.
+            frame::write_raw(transport, Opcode::Pong, &frame.body)?;
             tracing::debug!("answered a Discord IPC PING with a PONG");
             continue;
         }
@@ -233,6 +250,7 @@ fn next_frame(transport: &mut (impl std::io::Read + std::io::Write)) -> Result<V
             continue;
         }
         if opcode == Opcode::Close as u32 {
+            let payload = frame.json().unwrap_or(Value::Null);
             let code = payload
                 .pointer("/data/code")
                 .or_else(|| payload.get("code"))
@@ -248,6 +266,9 @@ fn next_frame(transport: &mut (impl std::io::Read + std::io::Write)) -> Result<V
         }
         tracing::debug!(opcode, "skipped an unknown Discord IPC opcode");
     }
+    Err(Error::Protocol(format!(
+        "Discord sent more than {MAX_CONTROL_FRAMES} control frames without a reply"
+    )))
 }
 
 /// Whether a frame read while waiting for `nonce` is this command's reply.
@@ -282,11 +303,18 @@ fn set_activity_command(activity: Option<&Activity>, nonce: &str) -> Value {
 /// uses `discord-ipc-{n}` under the first directory that has one, in the
 /// documented search order (`XDG_RUNTIME_DIR`, `TMPDIR`, `TMP`, `TEMP`, then
 /// `/tmp`); on Unix the opened stream carries `SOCKET_IO_TIMEOUT` read/write
-/// deadlines so a peer that never answers cannot park a caller forever.
+/// deadlines so a peer that never answers cannot park a caller forever, and a
+/// socket that belongs to another user is skipped (see [`trusted_owners`]).
 fn open_transport() -> Result<Transport, Error> {
     let mut last_error = None;
+    #[cfg(unix)]
+    let trusted = trusted_owners();
     for path in socket_paths() {
-        match open_socket(&path) {
+        #[cfg(unix)]
+        let opened = open_socket(&path, &trusted);
+        #[cfg(windows)]
+        let opened = open_socket(&path);
+        match opened {
             Ok(transport) => {
                 tracing::debug!(path = %path.display(), "connected to the Discord IPC socket");
                 return Ok(transport);
@@ -299,6 +327,34 @@ fn open_transport() -> Result<Transport, Error> {
         || "no candidate discord-ipc socket path exists".to_owned(),
         |error| error.to_string(),
     )))
+}
+
+/// Sub-directories of a runtime directory where a sandboxed Discord puts its
+/// socket instead of the directory itself: the Flatpak builds
+/// (`app/<application id>/`) and the Snap builds (`snap.<name>/`).
+#[cfg(unix)]
+const SANDBOX_SOCKET_DIRS: [&str; 6] = [
+    "app/com.discordapp.Discord",
+    "app/com.discordapp.DiscordCanary",
+    "app/com.discordapp.DiscordPTB",
+    "snap.discord",
+    "snap.discord-canary",
+    "snap.discord-ptb",
+];
+
+/// Append every candidate under one base directory: the directory itself first
+/// (a natively installed Discord), then the sandbox sub-directories.
+#[cfg(unix)]
+fn push_unix_candidates(paths: &mut Vec<PathBuf>, dir: &std::path::Path) {
+    for index in 0..SOCKET_COUNT {
+        paths.push(dir.join(format!("discord-ipc-{index}")));
+    }
+    for sub in SANDBOX_SOCKET_DIRS {
+        let sandbox = dir.join(sub);
+        for index in 0..SOCKET_COUNT {
+            paths.push(sandbox.join(format!("discord-ipc-{index}")));
+        }
+    }
 }
 
 /// The candidate socket paths, in the documented order.
@@ -321,9 +377,7 @@ fn socket_paths() -> Vec<PathBuf> {
             .collect();
         dirs.push(PathBuf::from("/tmp"));
         for dir in dirs {
-            for index in 0..SOCKET_COUNT {
-                paths.push(dir.join(format!("discord-ipc-{index}")));
-            }
+            push_unix_candidates(&mut paths, &dir);
         }
     }
 
@@ -339,9 +393,69 @@ fn open_socket(path: &std::path::Path) -> std::io::Result<Transport> {
         .open(path)
 }
 
-/// Connect to one candidate Unix socket path and apply the socket deadlines.
+/// The user ids a Discord socket may belong to: this process's own.
+///
+/// The search order ends in shared, world-writable directories (`/tmp`, and
+/// whatever `TMPDIR` names), where any local user can create a file called
+/// `discord-ipc-0`. Connecting to one hands that user everything the presence
+/// carries — what is playing, and when — and lets them stall the worker. A
+/// real Discord runs as the same user as Rift, so its socket is owned by that
+/// user and a planted one is not.
+///
+/// There is no safe std call for "my user id", so it is read off things that
+/// are this user's by construction: the process's own `/proc/self` (Linux), the
+/// home directory, and the runtime directory. A socket is accepted when its
+/// owner matches *any* of them, which keeps an unusual environment (a `/proc`
+/// that reports another owner, a `HOME` that is not the user's own) from
+/// turning the check into "presence never works". An empty list means none of
+/// them could be read; the check is then skipped rather than failed.
 #[cfg(unix)]
-fn open_socket(path: &std::path::Path) -> std::io::Result<Transport> {
+fn trusted_owners() -> Vec<u32> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut owners = Vec::new();
+    let candidates = [
+        Some(PathBuf::from("/proc/self")),
+        std::env::var_os("HOME").map(PathBuf::from),
+        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+    ];
+    for path in candidates.into_iter().flatten() {
+        if let Ok(metadata) = std::fs::metadata(&path) {
+            if !owners.contains(&metadata.uid()) {
+                owners.push(metadata.uid());
+            }
+        }
+    }
+    owners
+}
+
+/// Whether a socket owned by `owner` may be connected to, given the ids
+/// [`trusted_owners`] found. Pure so the rule is testable without other users.
+#[cfg(unix)]
+fn owner_is_trusted(owner: u32, trusted: &[u32]) -> bool {
+    trusted.is_empty() || trusted.contains(&owner)
+}
+
+/// Connect to one candidate Unix socket path and apply the socket deadlines.
+///
+/// A path that belongs to another user is refused before connecting. The
+/// check-then-connect gap is not exploitable in the directories this matters
+/// for: they are sticky, so nobody else can replace a file this user owns, and
+/// a file anybody else creates fails the check.
+#[cfg(unix)]
+fn open_socket(path: &std::path::Path, trusted: &[u32]) -> std::io::Result<Transport> {
+    use std::os::unix::fs::MetadataExt;
+
+    let owner = std::fs::metadata(path)?.uid();
+    if !owner_is_trusted(owner, trusted) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{} belongs to another user (uid {owner}); not connecting to it",
+                path.display()
+            ),
+        ));
+    }
     let stream = std::os::unix::net::UnixStream::connect(path)?;
     apply_socket_timeouts(&stream)?;
     Ok(stream)
@@ -401,6 +515,30 @@ fn next_nonce() -> String {
 mod tests {
     use super::*;
     use crate::activity::Timestamps;
+
+    /// A sandboxed Discord (Flatpak/Snap) keeps its socket in a sub-directory
+    /// of the runtime dir; those must be candidates, after the plain location.
+    #[cfg(unix)]
+    #[test]
+    fn sandboxed_discord_socket_locations_are_candidates() {
+        let mut paths = Vec::new();
+        push_unix_candidates(&mut paths, std::path::Path::new("/run/user/1000"));
+        let has = |p: &str| paths.iter().any(|path| path == std::path::Path::new(p));
+        assert_eq!(paths[0], PathBuf::from("/run/user/1000/discord-ipc-0"));
+        assert!(has(
+            "/run/user/1000/app/com.discordapp.Discord/discord-ipc-0"
+        ));
+        assert!(has("/run/user/1000/snap.discord/discord-ipc-0"));
+        assert!(has("/run/user/1000/snap.discord/discord-ipc-9"));
+        let first_sandbox = paths
+            .iter()
+            .position(|path| path.to_string_lossy().contains("/app/"))
+            .expect("a flatpak candidate");
+        assert_eq!(
+            first_sandbox, SOCKET_COUNT as usize,
+            "every plain candidate is tried before the sandbox ones"
+        );
+    }
 
     #[test]
     fn a_nonce_looks_like_a_v4_uuid_and_is_unique() {
@@ -530,7 +668,7 @@ mod tests {
         let path = dir.join("ipc.sock");
         let _listener = UnixListener::bind(&path).expect("bind the test socket");
 
-        let stream = open_socket(&path).expect("open the test socket");
+        let stream = open_socket(&path, &trusted_owners()).expect("open the test socket");
         assert_eq!(
             stream.read_timeout().expect("read timeout"),
             Some(SOCKET_IO_TIMEOUT),
@@ -544,6 +682,53 @@ mod tests {
 
         drop(stream);
         drop(_listener);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// A `discord-ipc-N` in a shared directory may have been put there by
+    /// another local user. Connecting would hand them what is playing, so a
+    /// socket this user does not own is refused — and one they do own (the real
+    /// Discord's) still connects.
+    #[test]
+    #[cfg(unix)]
+    fn a_socket_owned_by_another_user_is_not_connected_to() {
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::net::UnixListener;
+
+        // The rule itself.
+        assert!(owner_is_trusted(1000, &[1000]));
+        assert!(owner_is_trusted(1000, &[0, 1000]));
+        assert!(!owner_is_trusted(1001, &[1000]));
+        assert!(
+            owner_is_trusted(1001, &[]),
+            "with nothing to compare against the check is skipped, not failed"
+        );
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after the epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ro-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create the socket directory");
+        let path = dir.join("ipc.sock");
+        let listener = UnixListener::bind(&path).expect("bind the test socket");
+        let me = std::fs::metadata(&path).expect("stat the socket").uid();
+
+        // This process's own id is among the ones it trusts...
+        assert!(
+            trusted_owners().contains(&me),
+            "the ids read from the environment must include this user ({me}): {:?}",
+            trusted_owners()
+        );
+        // ...so its own socket opens, and the same socket seen as "someone
+        // else's" does not: the connection is never attempted.
+        open_socket(&path, &[me]).expect("a socket this user owns connects");
+        let refused = open_socket(&path, &[me.wrapping_add(1)])
+            .expect_err("a socket owned by another user must be refused");
+        assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+
+        drop(listener);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
     }
@@ -686,6 +871,78 @@ mod tests {
             transport.output.is_empty(),
             "PONG and unknown opcodes must not write anything back"
         );
+    }
+
+    /// Only a `FRAME` has to carry JSON. A keepalive with an empty payload, or
+    /// an opcode from a newer protocol revision with a body this client cannot
+    /// read, used to fail the whole read — the body was decoded before the
+    /// opcode was looked at — and take a working connection down with it.
+    #[test]
+    fn a_control_frame_does_not_have_to_carry_json() {
+        fn raw(opcode: u32, body: &[u8]) -> Vec<u8> {
+            let mut wire = Vec::new();
+            wire.extend_from_slice(&opcode.to_le_bytes());
+            wire.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            wire.extend_from_slice(body);
+            wire
+        }
+
+        let reply = json!({ "evt": "READY", "data": {} });
+        let mut input = Vec::new();
+        input.extend(raw(Opcode::Pong as u32, b""));
+        input.extend(raw(9, &[0xff, 0x00, 0x7b]));
+        input.extend(raw(Opcode::Ping as u32, b"not json"));
+        input.extend(encoded_frame(Opcode::Frame as u32, &reply));
+        let mut transport = FakeTransport::new(input);
+
+        assert_eq!(next_frame(&mut transport).expect("the reply"), reply);
+        assert_eq!(
+            transport.output,
+            raw(Opcode::Pong as u32, b"not json"),
+            "the PING payload is echoed back byte for byte"
+        );
+
+        // A CLOSE is a close whatever its body looks like.
+        let mut transport = FakeTransport::new(raw(Opcode::Close as u32, b"\x00\x01"));
+        let error = next_frame(&mut transport).expect_err("a close ends the session");
+        assert!(
+            matches!(&error, Error::Protocol(message) if message.contains("closed the IPC session")),
+            "expected the close to be reported as one: {error}"
+        );
+
+        // A FRAME still has to be JSON.
+        let mut transport = FakeTransport::new(raw(Opcode::Frame as u32, b"nope"));
+        assert!(matches!(
+            next_frame(&mut transport).expect_err("a reply must be JSON"),
+            Error::Json(_)
+        ));
+    }
+
+    /// A peer that only ever sends control frames must not hold the reader
+    /// forever: the wait for a `FRAME` gives up after a bounded number.
+    #[test]
+    fn an_endless_stream_of_control_frames_is_a_protocol_error() {
+        let mut input = Vec::new();
+        for _ in 0..(MAX_CONTROL_FRAMES * 4) {
+            input.extend(encoded_frame(Opcode::Pong as u32, &json!({})));
+            input.extend(encoded_frame(9, &json!({ "junk": true })));
+        }
+        let mut transport = FakeTransport::new(input);
+        let error = next_frame(&mut transport).expect_err("the wait must be bounded");
+        assert!(
+            format!("{error}").contains("control frames without a reply"),
+            "unexpected error: {error}"
+        );
+
+        // Exactly the budget of control frames followed by the reply is fine.
+        let reply = json!({ "evt": "READY", "data": {} });
+        let mut input = Vec::new();
+        for _ in 0..MAX_CONTROL_FRAMES {
+            input.extend(encoded_frame(Opcode::Pong as u32, &json!({})));
+        }
+        input.extend(encoded_frame(Opcode::Frame as u32, &reply));
+        let mut transport = FakeTransport::new(input);
+        assert_eq!(next_frame(&mut transport).expect("frame"), reply);
     }
 
     #[test]

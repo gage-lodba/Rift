@@ -129,6 +129,84 @@ fn one_item_click_pushes_exactly_one_action() {
     assert!(!is_open());
 }
 
+/// A submenu with more options than fit must scroll: the options past the
+/// sixth (e.g. the seventh playlist in "Add to playlist") have to be reachable.
+#[test]
+fn a_long_submenu_scrolls_to_reach_every_option() {
+    let _guard = lock();
+    let mut ui = Ui::new();
+    let viewport = Rect::new(0.0, 0.0, 1160.0, 740.0);
+    // An anchor at the left edge: the right-aligned card clamps to x = 8.
+    let anchor = Rect::new(0.0, 100.0, 28.0, 28.0);
+    let id = Id::from_str("test-submenu");
+    let count = SUBMENU_MAX_VISIBLE + 3;
+    let options: Vec<(String, Action)> = (0..count)
+        .map(|i| (format!("Playlist {i}"), Action::OpenArtist(format!("p{i}"))))
+        .collect();
+    let entries = vec![Entry::Sub {
+        icon: Some(Icon::Add),
+        label: "Add to playlist".into(),
+        enabled: true,
+        options,
+    }];
+
+    let step = |ui: &mut Ui, time: f64, mouse: (f32, f32), button: (bool, bool), wheel: f32| {
+        let input = crate::ui::InputState {
+            viewport,
+            mouse_pos: mouse,
+            mouse_in_window: true,
+            mouse_left_pressed: button.0,
+            mouse_left_down: button.0,
+            mouse_left_released: button.1,
+            scroll: (0.0, wheel),
+            time,
+            ..Default::default()
+        };
+        ui.begin_frame(input, viewport);
+        let mut actions = Vec::new();
+        let _ = layer(ui, &mut actions);
+        let _ = ui.end_frame();
+        actions
+    };
+
+    frame(&mut ui, 1.0, (0.0, 0.0), false, false);
+    open(&mut ui, id, anchor, entries);
+    let mut actions = Vec::new();
+    assert!(layer(&mut ui, &mut actions));
+    let _ = ui.end_frame();
+
+    // Card content starts 5 px inside the card at (8, anchor.bottom() + 4).
+    let content_x = 8.0 + 5.0;
+    let content_y = anchor.bottom() + 4.0 + 5.0;
+    let x = content_x + 20.0;
+    let sub_row = (x, content_y + MENU_ITEM_HEIGHT * 0.5);
+    let option_row = |visible_index: usize| {
+        (
+            x,
+            content_y + MENU_ITEM_HEIGHT * (1.5 + visible_index as f32),
+        )
+    };
+
+    // Expand the submenu.
+    assert!(step(&mut ui, 2.0, sub_row, (true, false), 0.0).is_empty());
+    assert!(step(&mut ui, 3.0, sub_row, (false, true), 0.0).is_empty());
+
+    // Wheel far past the end over the options: the list clamps at its bottom,
+    // so the last visible row is the last option.
+    let last_visible = option_row(SUBMENU_MAX_VISIBLE - 1);
+    assert!(step(&mut ui, 4.0, last_visible, (false, false), -10_000.0).is_empty());
+    assert!(step(&mut ui, 5.0, last_visible, (true, false), 0.0).is_empty());
+    let actions = step(&mut ui, 6.0, last_visible, (false, true), 0.0);
+    let expected = format!("p{}", count - 1);
+    assert!(
+        matches!(actions.as_slice(), [Action::OpenArtist(id)] if *id == expected),
+        "the last option is reachable after scrolling: {actions:?}"
+    );
+    assert!(open_id().is_none());
+    // Leave no consumed-frame state behind for the next test.
+    let _ = step(&mut ui, 7.0, (0.0, 0.0), (false, false), 0.0);
+}
+
 /// Escape closes the open menu without dispatching anything.
 #[test]
 fn escape_closes_the_menu_without_emitting() {

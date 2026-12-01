@@ -267,6 +267,9 @@ pub struct Ui {
     updated_textures: Vec<TextureUpdate>,
     dropped_textures: Vec<TextureId>,
     atlas_created: bool,
+    /// Whether the one-time icon prewarm has run (it waits for the first frame's
+    /// scale factor).
+    icons_prewarmed: bool,
     /// One-shot guard for the screen layer's generated app textures (fallback
     /// cover, logo, music note). It lives on `Ui`, not in a process static: a
     /// second `Ui` in the same process (tests, a future second window) renders
@@ -276,7 +279,6 @@ pub struct Ui {
 
     // ---- interaction ----
     active: Option<Id>,
-    active_seen: bool,
     focus: Option<Id>,
     focus_visible: bool,
     focus_taken_this_frame: bool,
@@ -379,15 +381,7 @@ impl Ui {
         Self::new_with_fonts_and_theme(Theme::default(), fonts)
     }
 
-    fn new_with_fonts_and_theme(theme: Theme, mut fonts: Fonts) -> Self {
-        // Icons are tiny and used on the first frame; warming them avoids a
-        // visible first-frame hitch while the atlas is being filled.
-        let prewarm_started = std::time::Instant::now();
-        fonts.prewarm_icons(&Icon::all_codepoints(), &[14.0, 16.0, 20.0, 24.0]);
-        tracing::debug!(
-            "startup: icon prewarm {:.1} ms",
-            prewarm_started.elapsed().as_secs_f64() * 1000.0
-        );
+    fn new_with_fonts_and_theme(theme: Theme, fonts: Fonts) -> Self {
         Self {
             theme,
             fonts,
@@ -404,9 +398,9 @@ impl Ui {
             updated_textures: Vec::new(),
             dropped_textures: Vec::new(),
             atlas_created: false,
+            icons_prewarmed: false,
             generated_textures_uploaded: false,
             active: None,
-            active_seen: false,
             focus: None,
             focus_visible: false,
             focus_taken_this_frame: false,
@@ -456,6 +450,22 @@ impl Ui {
         self.keyboard_used = !input.keys.is_empty() || !input.text.is_empty();
         self.fonts.set_scale(input.scale_factor.max(0.1));
         self.fonts.begin_frame();
+        if !self.icons_prewarmed {
+            // Icons are tiny and used on the first frame; warming them avoids a
+            // visible first-frame hitch while the atlas is being filled. This
+            // runs here rather than in the constructor because the scale is
+            // only known now: prewarming at 1.0 was thrown away by the first
+            // `set_scale` on every HiDPI display (a scale change discards the
+            // atlas), which was most of this work wasted at startup.
+            self.icons_prewarmed = true;
+            let prewarm_started = std::time::Instant::now();
+            self.fonts
+                .prewarm_icons(&Icon::all_codepoints(), &[14.0, 16.0, 20.0, 24.0]);
+            tracing::debug!(
+                "startup: icon prewarm {:.1} ms",
+                prewarm_started.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         self.input = input;
 
         // Reset per-frame state, keeping capacities.
@@ -471,7 +481,6 @@ impl Ui {
         self.paint_target = PaintTarget::Base;
         self.clip_stack.clear();
         self.current_clip = None;
-        self.active_seen = false;
         if self.input.focus_lost {
             // The window lost focus between frames: the release edge for any
             // held press/drag will never be delivered, so drop the latch.
@@ -578,7 +587,6 @@ impl Ui {
         } else {
             None
         };
-        self.active_seen = false;
 
         // Blockers recorded this frame apply from the next frame on.
         std::mem::swap(&mut self.blockers, &mut self.next_blockers);
@@ -991,7 +999,6 @@ impl Ui {
 
         if self.active == Some(id) {
             r.active = true;
-            self.active_seen = true;
             if sense.drag && self.input.mouse_left_down {
                 let d = pos - self.drag_start;
                 r.dragged = d.length() > 2.0;

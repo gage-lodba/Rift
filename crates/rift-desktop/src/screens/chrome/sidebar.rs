@@ -131,10 +131,17 @@ pub(super) fn drag_visual_index(i: usize, from: usize, over: usize) -> usize {
     }
 }
 
-/// Slot under `pointer_y` for a scroll content top of `content_top`.
+/// Slot under `pointer_y` for a scroll content top of `content_top`: the row
+/// whose pitch band contains the pointer.
+///
+/// This floors rather than rounds. Rounding put the lower half of row `i` in
+/// slot `i + 1`, so a press there that drifted a few pixels and released on the
+/// *same* row counted as a move to the next slot: the playlists were reordered
+/// and the click's navigation was swallowed. With the floor, a release anywhere
+/// on the origin row is "in place".
 fn slot_at(pointer_y: f32, content_top: f32, count: usize) -> Option<usize> {
     (count > 0).then(|| {
-        (((pointer_y - content_top) / PLAYLIST_PITCH).round() as isize)
+        (((pointer_y - content_top) / PLAYLIST_PITCH).floor() as isize)
             .clamp(0, count.saturating_sub(1) as isize) as usize
     })
 }
@@ -193,7 +200,7 @@ pub fn sidebar(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, rect: 
     let home_active = state.view == View::Home;
     if side_row(
         ui,
-        side_row_id("Home", home_active),
+        side_row_id("Home"),
         Rect::new(x, y, w, SIDE_ITEM_H),
         Some(Icon::Home),
         "Home",
@@ -218,7 +225,7 @@ pub fn sidebar(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, rect: 
     let liked_playing = state.playing_source() == Some("liked");
     let liked = side_row(
         ui,
-        side_row_id("Liked Songs", liked_active),
+        side_row_id("Liked Songs"),
         Rect::new(x, y, w, SIDE_ITEM_H),
         if liked_playing {
             None
@@ -257,12 +264,7 @@ pub fn sidebar(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, rect: 
     let (import_y, file_y, settings_y, divider_y) = sidebar_pinned_rows(rect);
     let region = Rect::new(x, y, w, (import_y - 8.0 - y).max(0.0));
 
-    // Move the playlist list out of `State` for the frame: the row painters and
-    // the header below need `&mut State` (cover requests, editor drafts), so
-    // borrowing straight from `state.library` would conflict — and cloning the
-    // list (with every track) on every frame would allocate on the hot path.
-    // The list goes back before the pinned rows draw.
-    let playlists = std::mem::take(&mut state.library.playlists);
+    let playlists = &state.library.playlists;
     let playlist_count = playlists.len();
 
     // Window focus loss: the release edge for a held drag will never arrive, so
@@ -280,6 +282,13 @@ pub fn sidebar(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, rect: 
         from.get()
             .is_some_and(|from| playlist_count == 0 || from >= playlist_count)
     }) {
+        PLAYLIST_DRAG_FROM.with(|from| from.set(None));
+    }
+    // The button is up on a frame that is not its release frame: the release
+    // happened while the sidebar was not drawn, so the retained index is stale.
+    // Without this the next ordinary click's release would commit a move from
+    // that old row.
+    if !ui.input().mouse_left_down && !ui.input().mouse_left_released {
         PLAYLIST_DRAG_FROM.with(|from| from.set(None));
     }
 
@@ -502,7 +511,7 @@ pub fn sidebar(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, rect: 
                 new_playlist_input(ui, state, actions, Rect::new(x, new_row_y, w, SIDE_ITEM_H));
             } else if side_row(
                 ui,
-                side_row_id("New playlist", false),
+                side_row_id("New playlist"),
                 Rect::new(x, new_row_y, w, SIDE_ITEM_H),
                 Some(Icon::Add),
                 "New playlist",
@@ -550,7 +559,6 @@ pub fn sidebar(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, rect: 
             }
         }
     });
-    state.library.playlists = playlists;
 
     // Plain clicks still navigate. Only a committed move, a drag that started
     // this frame or a focus-loss cancel swallows the frame's click.
@@ -567,7 +575,7 @@ pub fn sidebar(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, rect: 
         import_playlist_input(ui, state, actions, Rect::new(x, import_y, w, SIDE_ITEM_H));
     } else if side_row(
         ui,
-        side_row_id("Import playlist", false),
+        side_row_id("Import playlist"),
         Rect::new(x, import_y, w, SIDE_ITEM_H),
         Some(Icon::Download),
         "Import playlist",
@@ -582,7 +590,7 @@ pub fn sidebar(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, rect: 
     }
     if side_row(
         ui,
-        side_row_id("Import from file", false),
+        side_row_id("Import from file"),
         Rect::new(x, file_y, w, SIDE_ITEM_H),
         Some(Icon::Album),
         "Import from file",
@@ -605,7 +613,7 @@ pub fn sidebar(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, rect: 
     let settings_active = state.view == View::Settings;
     if side_row(
         ui,
-        side_row_id("Settings", settings_active),
+        side_row_id("Settings"),
         Rect::new(x, settings_y, w, SIDE_ITEM_H),
         Some(Icon::Settings),
         "Settings",

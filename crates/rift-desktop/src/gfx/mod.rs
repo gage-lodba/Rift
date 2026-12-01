@@ -201,9 +201,8 @@ pub struct Renderer {
     /// Per-frame-in-flight dynamic vertex buffers.
     vertex_buffers: Vec<Subbuffer<[Vertex2D]>>,
     vertex_capacity: usize,
-    /// Buffers/descriptors replaced by a growth or format change, kept alive
-    /// until the GPU has provably finished with them.
-    retired_uniforms: Vec<(u64, Subbuffer<ViewportUbo>, Arc<DescriptorSet>)>,
+    /// Vertex buffers replaced by a growth, kept alive until the GPU has
+    /// provably finished with them.
     retired_vertex_buffers: Vec<(u64, Subbuffer<[Vertex2D]>)>,
     previous_frame_end: Option<Box<dyn GpuFuture>>,
     frame_index: u64,
@@ -370,7 +369,6 @@ impl Renderer {
             uniforms,
             vertex_buffers,
             vertex_capacity: INITIAL_VERTEX_CAPACITY,
-            retired_uniforms: Vec::new(),
             retired_vertex_buffers: Vec::new(),
             previous_frame_end: None,
             frame_index: 0,
@@ -429,7 +427,6 @@ impl Renderer {
             uniforms,
             vertex_buffers,
             vertex_capacity: INITIAL_VERTEX_CAPACITY,
-            retired_uniforms: Vec::new(),
             retired_vertex_buffers: Vec::new(),
             previous_frame_end: None,
             frame_index: 0,
@@ -567,6 +564,17 @@ impl Renderer {
         // swapchain recreation failure) would otherwise drop the only copy of
         // the diff, leaving a permanent white cover for the cached id and
         // leaking every dropped texture.
+        //
+        // A region upload writes into an image the previous frame sampled (the
+        // glyph atlas). That frame's future is still held in
+        // `previous_frame_end`, and until it is cleaned up Vulkano keeps the
+        // image locked for GPU reads: submitting the copy on its own future
+        // fails the submit-time access check (`AlreadyInUse`), which would drop
+        // this frame and lose the glyph. Release the previous frame first; it
+        // is one frame old, so this is normally an already-signalled fence.
+        if writes_into_live_textures(paint) && self.previous_frame_end.is_some() {
+            self.wait_idle();
+        }
         self.textures.sync(paint)?;
         self.note_missing_textures(paint);
 
@@ -648,9 +656,8 @@ impl Renderer {
                 // Not recoverable without recreating the device; report it instead
                 // of pretending the next frame will work.
                 Err(VulkanError::DeviceLost) => {
-                    return Err(anyhow!(
-                        "Vulkan device lost while acquiring a swapchain image"
-                    ));
+                    return Err(anyhow::Error::new(DeviceLost)
+                        .context("Vulkan device lost while acquiring a swapchain image"));
                 }
                 Err(error) => return Err(anyhow!("acquiring a swapchain image: {error}")),
             };
@@ -717,7 +724,8 @@ impl Renderer {
                 self.recreate_swapchain = true;
             }
             Err(VulkanError::DeviceLost) => {
-                return Err(anyhow!("Vulkan device lost while presenting a frame"));
+                return Err(anyhow::Error::new(DeviceLost)
+                    .context("Vulkan device lost while presenting a frame"));
             }
             Err(error) => return Err(anyhow!("presenting a frame: {error}")),
         }
@@ -948,8 +956,6 @@ impl Renderer {
         let frame = self.frame_index;
         self.retired_vertex_buffers
             .retain(|(retired_at, _)| frame.saturating_sub(*retired_at) < RETIRE_FRAMES);
-        self.retired_uniforms
-            .retain(|(retired_at, _, _)| frame.saturating_sub(*retired_at) < RETIRE_FRAMES);
     }
 
     /// Records the render pass and all draw calls for one frame.
@@ -1153,6 +1159,59 @@ impl Renderer {
 
         Ok(bytes.to_vec())
     }
+}
+
+/// Whether applying `paint`'s texture queue writes into an image an earlier
+/// frame may still be reading (an in-place region update), as opposed to only
+/// creating fresh images and swapping them in.
+fn writes_into_live_textures(paint: &PaintList) -> bool {
+    paint
+        .updated
+        .iter()
+        .any(|update| matches!(update, paint::TextureUpdate::Region(_)))
+}
+
+/// The Vulkan device behind a [`Renderer`] is gone (driver reset or update, a
+/// removed GPU, some suspend/resume paths).
+///
+/// Nothing drawn through that renderer can succeed again: every later frame
+/// fails the same way. It is fatal **by design** — there is no device-recreation
+/// path. Recovering would mean tearing the dead renderer down and building a
+/// new one for the same window, and vulkano's teardown waits on the device and
+/// unwraps the result (`FenceSignalFuture`/`PresentFuture` drops), so on a lost
+/// device it panics; none of it can be exercised without a real device loss
+/// either. `main.rs` therefore uses [`is_device_lost`] to tell this apart from
+/// an error the next frame may not hit, exits the event loop, and leaks the
+/// dead renderer rather than dropping it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceLost;
+
+impl std::fmt::Display for DeviceLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the Vulkan device was lost")
+    }
+}
+
+impl std::error::Error for DeviceLost {}
+
+/// Whether `error` (from [`Renderer::frame`]) means the device was lost.
+///
+/// Looks through the whole cause chain: the swapchain paths tag the loss with
+/// [`DeviceLost`] themselves, while other paths (texture uploads, buffer
+/// growth) surface the driver's own `VulkanError::DeviceLost` underneath their
+/// context.
+pub fn is_device_lost(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.is::<DeviceLost>()
+            || matches!(
+                cause.downcast_ref::<VulkanError>(),
+                Some(VulkanError::DeviceLost)
+            )
+            || matches!(
+                cause.downcast_ref::<Validated<VulkanError>>(),
+                Some(Validated::Error(VulkanError::DeviceLost))
+            )
+    })
 }
 
 impl Drop for Renderer {

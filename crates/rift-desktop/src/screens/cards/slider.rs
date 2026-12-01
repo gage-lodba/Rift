@@ -57,16 +57,6 @@ pub fn slider(ui: &mut Ui, rect: Rect, id: Id, fraction: f32, theme: &Theme) -> 
     if resp.hovered {
         ui.set_cursor(crate::ui::CursorShape::Pointer);
     }
-    let mut fraction = fraction.clamp(0.0, 1.0);
-    let mut dragged_fraction = None;
-    if resp.active {
-        let pointer_x = ui.input().mouse_pos.0;
-        let travel = (rect.w - THUMB_R * 2.0).max(1.0);
-        let f = ((pointer_x - (rect.x + THUMB_R)) / travel).clamp(0.0, 1.0);
-        fraction = f;
-        dragged_fraction = Some(f);
-    }
-
     // Track: Chromium's range track is ~3.5 px tall and inset 2 px from the
     // input's box (`margin: 2px` in the UA stylesheet) — the reference's
     // blended edge rows (669/672 on the seek bar) fall out of exactly this.
@@ -77,6 +67,21 @@ pub fn slider(ui: &mut Ui, rect: Rect, id: Id, fraction: f32, theme: &Theme) -> 
         (rect.w - TRACK_INSET * 2.0).max(2.0),
         rect.h,
     );
+
+    let mut fraction = fraction.clamp(0.0, 1.0);
+    let mut dragged_fraction = None;
+    if resp.active {
+        // The same geometry the thumb is painted with and the release commits
+        // with (the inset track), so the thumb sits under the pointer while
+        // dragging and the committed value is the last one shown. Measuring
+        // against the outer rect left the thumb up to 2 px off the pointer and
+        // made the commit differ slightly from the final dragged value.
+        let pointer_x = ui.input().mouse_pos.0;
+        let travel = (track_rect.w - THUMB_R * 2.0).max(1.0);
+        let f = ((pointer_x - (track_rect.x + THUMB_R)) / travel).clamp(0.0, 1.0);
+        fraction = f;
+        dragged_fraction = Some(f);
+    }
     let track_y = track_rect.y + (track_rect.h - 3.5) * 0.5;
     let track = Rect::new(track_rect.x, track_y, track_rect.w, 3.5);
     ui.rounded_rect(track, theme.seek_track, 1.75);
@@ -138,7 +143,12 @@ pub fn slider(ui: &mut Ui, rect: Rect, id: Id, fraction: f32, theme: &Theme) -> 
     // keyboard activation has no pointer position, so committing `mouse_pos`
     // for it would seek to wherever the mouse happens to be parked; only a
     // pointer click/drag may commit a fraction.
-    let committed = resp.pointer_clicked() || released_source || (resp.hovered && released);
+    //
+    // A bare "released while hovering" is deliberately *not* a commit:
+    // `Response::hovered` is pure geometry, so a release that belongs to another
+    // widget's gesture (a queue-row drag dropped over the seek bar, a transport
+    // button press cancelled by sliding off it) would otherwise seek.
+    let committed = resp.pointer_clicked() || released_source;
     let committed_fraction = if committed {
         let pointer_x = ui.input().mouse_pos.0;
         let travel = (track_rect.w - THUMB_R * 2.0).max(1.0);
@@ -227,6 +237,40 @@ mod tests {
         );
     }
 
+    /// The value shown while dragging and the value committed on release are
+    /// computed from the same geometry, so releasing where the thumb is commits
+    /// exactly what was shown.
+    #[test]
+    fn the_committed_fraction_is_the_last_dragged_one() {
+        clear_drag_source();
+        let mut ui = Ui::new();
+        let at = (SLIDER.x + SLIDER.w * 0.3, SLIDER.center().1);
+        let press = InputState {
+            mouse_left_down: true,
+            mouse_left_pressed: true,
+            ..input((SLIDER.x + SLIDER.w * 0.6, SLIDER.center().1), 0.0)
+        };
+        let _ = frame(&mut ui, press);
+        let held = InputState {
+            mouse_left_down: true,
+            ..input(at, 0.1)
+        };
+        let dragged = frame(&mut ui, held)
+            .dragged_fraction
+            .expect("the drag reports a fraction");
+        let release = InputState {
+            mouse_left_released: true,
+            ..input(at, 0.2)
+        };
+        let committed = frame(&mut ui, release)
+            .committed_fraction
+            .expect("the release commits");
+        assert!(
+            (dragged - committed).abs() < 1e-6,
+            "dragged {dragged} vs committed {committed}"
+        );
+    }
+
     /// A plain click (no drag) commits the fraction under the pointer too.
     #[test]
     fn click_commits_the_pointer_fraction() {
@@ -247,6 +291,36 @@ mod tests {
         assert!(out.committed);
         let fraction = out.committed_fraction.expect("commit fraction");
         assert!((fraction - 0.5).abs() < 0.02, "fraction {fraction}");
+    }
+
+    /// A gesture that started somewhere else (a queue-row drag, a cancelled
+    /// button press) and merely ends over the slider is not the slider's: the
+    /// release must not commit a seek.
+    #[test]
+    fn a_release_from_another_gesture_does_not_commit() {
+        clear_drag_source();
+        let mut ui = Ui::new();
+        let elsewhere = (SLIDER.center().0, SLIDER.bottom() + 80.0);
+        let over = (SLIDER.center().0, SLIDER.center().1);
+        let press = InputState {
+            mouse_left_down: true,
+            mouse_left_pressed: true,
+            ..input(elsewhere, 0.0)
+        };
+        let _ = frame(&mut ui, press);
+        let held = InputState {
+            mouse_left_down: true,
+            ..input(over, 0.1)
+        };
+        let _ = frame(&mut ui, held);
+        let release = InputState {
+            mouse_left_released: true,
+            ..input(over, 0.2)
+        };
+        let out = frame(&mut ui, release);
+        assert!(out.response.hovered, "the release is over the slider");
+        assert!(!out.committed, "a foreign release must not commit");
+        assert_eq!(out.committed_fraction, None);
     }
 
     /// Enter/Space on the focused slider is a keyboard activation, not a

@@ -247,7 +247,7 @@ fn artist_link_hover_visual_png() {
     let row = Rect::new(20.0, 60.0, 500.0, TROW_HEIGHT);
     let viewport = Rect::new(0.0, 0.0, 540.0, 160.0);
     let mut ui = Ui::new();
-    let mut state = State::default();
+    let state = State::default();
     let id = Id::from_str("visual/artist-row");
     let artist_x = row.x + TROW_PAD_X + TROW_COVER + TROW_GAP;
     let artist_y =
@@ -260,15 +260,7 @@ fn artist_link_hover_visual_png() {
         ..InputState::default()
     };
     ui.begin_frame(input, viewport);
-    let _ = track_row(
-        &mut ui,
-        &mut state,
-        id,
-        row,
-        &track,
-        0,
-        TrackRowOpts::default(),
-    );
+    let _ = track_row(&mut ui, &state, id, row, &track, 0, TrackRowOpts::default());
     let paint = ui.end_frame();
 
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -491,7 +483,7 @@ fn known_fraction_paints_the_determinate_bar_inside_the_row() {
         ..InputState::default()
     };
     ui.begin_frame(press, viewport);
-    let _ = track_row(&mut ui, &mut state, id, row, &track, 0, opts);
+    let _ = track_row(&mut ui, &state, id, row, &track, 0, opts);
     let _ = ui.end_frame();
     let release = InputState {
         viewport,
@@ -502,7 +494,7 @@ fn known_fraction_paints_the_determinate_bar_inside_the_row() {
         ..InputState::default()
     };
     ui.begin_frame(release, viewport);
-    let resp = track_row(&mut ui, &mut state, id, row, &track, 0, opts);
+    let resp = track_row(&mut ui, &state, id, row, &track, 0, opts);
     let _ = ui.end_frame();
     assert!(
         resp.played,

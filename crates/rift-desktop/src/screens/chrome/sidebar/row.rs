@@ -39,8 +39,12 @@ pub(super) fn sidebar_pinned_rows(rect: Rect) -> (f32, f32, f32, f32) {
 /// Stable id of a nav sidebar row (matches [`side_row`]'s caller-side id
 /// derivation, so inline editors can tell "focus is still on the row that
 /// opened me" from "focus moved elsewhere, close").
-pub(super) fn side_row_id(label: &str, active: bool) -> Id {
-    Id::from_str("sidebar/row").with((label, active))
+///
+/// The id depends on the label only. It used to hash `active` in as well, so
+/// activating a row with the keyboard gave it a new id on the next frame and
+/// the framework dropped keyboard focus (the focused id was no longer drawn).
+pub(super) fn side_row_id(label: &str) -> Id {
+    Id::from_str("sidebar/row").with(label)
 }
 
 /// Stable id of a playlist row and of its kebab menu: derived from the
