@@ -95,7 +95,7 @@ embed-resource = "3"
 # happened. `MessageBoxW` gives it a visible, ownership-free error dialog; it is
 # target-gated so Linux/macOS builds do not pull in the Windows API tables.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
 ] }
