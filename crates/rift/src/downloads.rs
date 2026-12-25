@@ -264,6 +264,9 @@ pub struct Downloads {
     /// Bounds how many transfers run at once across every batch; see
     /// [`MAX_CONCURRENT_DOWNLOADS`].
     transfers: tokio::sync::Semaphore,
+    /// Held from taking a snapshot until it is handed over; see
+    /// [`publish`](Self::publish).
+    publishing: Mutex<()>,
 }
 
 /// Most offline transfers in flight at once, across every download batch.
@@ -432,6 +435,7 @@ impl Downloads {
             claims: Mutex::new(Claims::default()),
             names_writer,
             transfers: tokio::sync::Semaphore::new(MAX_CONCURRENT_DOWNLOADS),
+            publishing: Mutex::new(()),
         }
     }
 
@@ -571,11 +575,8 @@ impl Downloads {
 
     /// Whether a download for `id` is currently in flight.
     ///
-    /// Not read by the production paths (the UI gets the whole set from
-    /// [`state`](Self::state)), but it is the natural single-item query next to
-    /// [`is_downloaded`](Self::is_downloaded) and the store tests pin its
-    /// behaviour.
-    #[allow(dead_code)]
+    /// Read by the "kept offline" rule, for which a track on its way to disk is
+    /// as good as one already there.
     pub fn is_downloading(&self, id: &str) -> bool {
         self.downloading.lock_safe().contains(id)
     }
@@ -902,6 +903,8 @@ impl Downloads {
     /// downloading. Canceled ids are filtered out defensively: the transitions
     /// already remove them, and a tombstone must never leak back into the UI as
     /// a live status.
+    ///
+    /// To send the snapshot somewhere, use [`publish`](Self::publish).
     pub fn state(&self) -> DownloadState {
         let downloaded = self.downloaded.lock_safe();
         let downloading = self.downloading.lock_safe();
@@ -920,12 +923,62 @@ impl Downloads {
                 .collect(),
         }
     }
+
+    /// Take a snapshot and hand it to `send`, one caller at a time.
+    ///
+    /// Several batches report at once. With the snapshot and the send as two
+    /// free steps, one batch could take its snapshot, lose the CPU, and send it
+    /// after another batch had sent a newer one: the UI replaces its whole state
+    /// with each snapshot, so a finished song went back to "Downloading…" and,
+    /// if nothing else was in flight, stayed there. Whoever changes the store
+    /// and then publishes is now certain that the last snapshot sent has the
+    /// change.
+    ///
+    /// This lock is taken before every other one in the store, and `send` must
+    /// not call back into `publish`.
+    pub fn publish(&self, send: impl FnOnce(DownloadState)) {
+        let _turn = self.publishing.lock_safe();
+        send(self.state());
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::util::testing::TempDir;
+
+    /// A snapshot taken earlier must never be delivered after a newer one: the
+    /// UI would show a finished song as downloading for good.
+    #[test]
+    fn an_older_snapshot_is_never_published_after_a_newer_one() {
+        use std::time::Duration;
+
+        let dir = TempDir::new("publish-order");
+        let downloads = Downloads::load(dir.path().to_path_buf());
+        let token = downloads.begin_claim("a").expect("claim");
+        let sent = Mutex::new(Vec::new());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                downloads.publish(|state| {
+                    // The snapshot is taken; dawdle before delivering it.
+                    entered_tx.send(()).expect("signal");
+                    std::thread::sleep(Duration::from_millis(100));
+                    sent.lock_safe().push(state.downloading.contains("a"));
+                });
+            });
+            entered_rx.recv().expect("the first snapshot is taken");
+            downloads.fail_attempt("a", token);
+            downloads.publish(|state| sent.lock_safe().push(state.downloading.contains("a")));
+        });
+
+        assert_eq!(
+            *sent.lock_safe(),
+            [true, false],
+            "the last word must be that the download ended"
+        );
+    }
 
     /// A read-only load (preview mode) reports the same offline tracks and
     /// changes nothing on disk: no directory is created, no leftover is cleaned

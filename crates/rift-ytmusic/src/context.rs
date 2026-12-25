@@ -3,10 +3,12 @@
 use std::sync::OnceLock;
 
 use serde_json::{json, Value};
-use tracing::warn;
+use tracing::{debug, warn};
 
+use crate::client::{is_transient, TRANSIENT_RETRY_DELAY};
+use crate::error::Result;
 use crate::transport;
-use crate::wait::{SingleFlight, Turn};
+use crate::wait::{pause, SingleFlight, Turn};
 
 /// `InnerTube` client name for the `YouTube` Music web client.
 pub const CLIENT_NAME: &str = "WEB_REMIX";
@@ -168,7 +170,7 @@ pub async fn client_version(http: &reqwest::Client, user_agent: &str) -> String 
     match cache.scrape.turn(|| cache.value.get().cloned()).await {
         Turn::Ready(version) => version,
         Turn::Lead(lead) => {
-            let scraped = scrape(http, user_agent).await;
+            let scraped = scrape_with_retry(http, user_agent).await;
             let failure = scraped
                 .is_none()
                 .then(|| "the home page carried no client version".to_owned());
@@ -205,17 +207,37 @@ fn resolve_client_version(
     }
 }
 
-/// One scrape of the home page for the client version; `None` for any failure.
+/// [`scrape`], repeated once after a transient failure; `None` when there is no
+/// version to be had.
+///
+/// The repeat has to happen here. A visitor fetch that fails makes the request
+/// fail, and `Client::post` retries it; a scrape that fails does not, it makes
+/// every request waiting on this flight go out with the old fallback version,
+/// which innertube answers with a 400 that nothing retries. One dropped
+/// connection at startup therefore failed all of them.
+///
+/// Every other failure (a refused request, an oversized page, a page with no
+/// version in it) would only repeat itself, and means the fallback for this call.
+async fn scrape_with_retry(http: &reqwest::Client, user_agent: &str) -> Option<String> {
+    match scrape(http, user_agent).await {
+        Err(error) if is_transient(&error) => {
+            debug!(%error, "transient client-version scrape failure; retrying once");
+            pause(TRANSIENT_RETRY_DELAY).await;
+            scrape(http, user_agent).await.ok()?
+        }
+        outcome => outcome.ok()?,
+    }
+}
+
+/// One scrape of the home page for the client version; `Ok(None)` when the page
+/// carries none.
 ///
 /// The request and the bounded read are the shared ones in `transport` — the
-/// same request, consent cookie included, that the visitor scrape makes. Every
-/// way this can fail (transport, a non-success status, an oversized page, no
-/// version in it) has the same consequence here, the fallback for this call, so
-/// they are deliberately folded into `None`.
-async fn scrape(http: &reqwest::Client, user_agent: &str) -> Option<String> {
-    let resp = transport::get_home_page(http, user_agent).await.ok()?;
-    let body = transport::read_home_page(resp).await.ok()?;
-    extract_client_version(&body)
+/// same request, consent cookie included, that the visitor scrape makes.
+async fn scrape(http: &reqwest::Client, user_agent: &str) -> Result<Option<String>> {
+    let resp = transport::get_home_page(http, user_agent).await?;
+    let body = transport::read_home_page(resp).await?;
+    Ok(extract_client_version(&body))
 }
 
 /// The `"INNERTUBE_CONTEXT_CLIENT_VERSION":"…"` literal in the home page.

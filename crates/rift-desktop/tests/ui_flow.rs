@@ -1406,6 +1406,38 @@ fn update_banner_buttons_win_over_the_queue_panel_underneath() {
         "the queue row underneath must not also act: {:?}",
         h.calls()
     );
+
+    // The text is not a button, but it is still the banner: a click on it must
+    // not reach the queue row underneath either.
+    let _ = h.take_calls();
+    h.click(banner.x + overlays::BANNER_PAD_L + 20.0, banner.center().1);
+    assert!(
+        h.calls().is_empty(),
+        "a click on the banner's text does nothing: {:?}",
+        h.calls()
+    );
+
+    // With the queue hidden the banner covers songs of the main list. A right
+    // click, on the text or on a button, must not open the menu of one.
+    queue_screen::set_collapsed(true);
+    h.app.state.view = View::Liked;
+    h.app.state.library.liked = (0..40).map(|i| minimal_track(&format!("l{i}"))).collect();
+    h.frame();
+    for x in [
+        banner.x + overlays::BANNER_PAD_L + 20.0,
+        download.center().0,
+    ] {
+        h.move_to(x, banner.center().1);
+        h.frame_with(|input| input.mouse_right_pressed = true);
+        h.frame_with(|input| input.mouse_right_released = true);
+        assert!(!menu::is_open(), "a right click at {x} opened a menu");
+    }
+    // The same click does open it once the banner is gone.
+    h.app.state.update_banner = None;
+    h.frame();
+    h.frame_with(|input| input.mouse_right_pressed = true);
+    assert!(menu::is_open(), "there is a song underneath");
+    menu::close(&mut h.app.ui);
 }
 
 // ---------------------------------------------------------------------------

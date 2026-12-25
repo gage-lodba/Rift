@@ -207,6 +207,92 @@ fn a_long_submenu_scrolls_to_reach_every_option() {
     let _ = step(&mut ui, 7.0, (0.0, 0.0), (false, false), 0.0);
 }
 
+/// The same options with the keyboard: Down must go past the last visible one,
+/// scroll to follow, and activate it; Up must come all the way back.
+#[test]
+fn the_arrow_keys_reach_every_option_of_a_long_submenu() {
+    use crate::ui::{InputState, Key, KeyInput, Modifiers};
+
+    let _guard = lock();
+    let mut ui = Ui::new();
+    let viewport = Rect::new(0.0, 0.0, 1160.0, 740.0);
+    let id = Id::from_str("test-submenu-keys");
+    let count = SUBMENU_MAX_VISIBLE + 3;
+    let options = (0..count)
+        .map(|i| (format!("Playlist {i}"), Action::OpenArtist(format!("p{i}"))))
+        .collect();
+    let mut time = 1.0;
+    let mut press = |ui: &mut Ui, key: Option<Key>| {
+        time += 0.1;
+        let input = InputState {
+            viewport,
+            time,
+            keys: key
+                .map(|key| KeyInput {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::default(),
+                })
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        ui.begin_frame(input, viewport);
+        let mut actions = Vec::new();
+        let _ = layer(ui, &mut actions);
+        let _ = ui.end_frame();
+        actions
+    };
+
+    press(&mut ui, None);
+    open(
+        &mut ui,
+        id,
+        Rect::new(0.0, 100.0, 28.0, 28.0),
+        vec![Entry::Sub {
+            icon: Some(Icon::Add),
+            label: "Add to playlist".into(),
+            enabled: true,
+            options,
+        }],
+    );
+    press(&mut ui, None);
+    assert!(press(&mut ui, Some(Key::Enter)).is_empty(), "expands");
+    press(&mut ui, None);
+
+    let entry_id = id.with(("entry", 0u64));
+    let scroll = super::state::options_scroll_id(id, 0);
+    for oi in 0..count {
+        assert!(press(&mut ui, Some(Key::Down)).is_empty());
+        assert_eq!(ui.focused_id(), Some(entry_id.with(oi as u64)));
+    }
+    let bottom = (count - SUBMENU_MAX_VISIBLE) as f32 * MENU_ITEM_HEIGHT;
+    assert_eq!(ui.scroll_offset(scroll), bottom);
+    for _ in 0..count {
+        press(&mut ui, Some(Key::Up));
+    }
+    assert_eq!(ui.focused_id(), Some(entry_id), "back on the submenu row");
+    assert_eq!(ui.scroll_offset(scroll), 0.0);
+
+    press(&mut ui, Some(Key::End));
+    // The wheel scrolled the focused option out of view: Enter still means it.
+    ui.set_scroll_offset(scroll, 0.0);
+    press(&mut ui, None);
+    assert_eq!(
+        ui.scroll_offset(scroll),
+        0.0,
+        "the wheel's position is kept"
+    );
+    let actions = press(&mut ui, Some(Key::Enter));
+    let expected = format!("p{}", count - 1);
+    assert!(
+        matches!(actions.as_slice(), [Action::OpenArtist(id)] if *id == expected),
+        "the last option is activated: {actions:?}"
+    );
+    press(&mut ui, None);
+}
+
 /// Escape closes the open menu without dispatching anything.
 #[test]
 fn escape_closes_the_menu_without_emitting() {

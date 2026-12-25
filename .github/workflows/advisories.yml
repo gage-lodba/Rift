@@ -1,0 +1,36 @@
+name: Advisories
+
+# Check the committed `Cargo.lock` against the RustSec advisory database every
+# day. An advisory is published when somebody finds a problem, not when this
+# repository changes, and `ci.yml` only looks on a push or a pull request: a
+# quiet month would leave a vulnerable dependency unnoticed for a month.
+#
+# Separate from `ci.yml` so the schedule does not rebuild three platforms, and so
+# a push to `main` (which cancels CI runs of the same ref) cannot cancel it. A
+# failed scheduled run is reported by GitHub's usual workflow notification.
+# GitHub disables schedules in a public repository after 60 days without
+# activity; `workflow_dispatch` allows a run by hand.
+on:
+  schedule:
+    # Off the full hour, when GitHub's scheduler is busiest and may drop runs.
+    - cron: '23 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  advisories:
+    name: cargo-deny (advisories)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The same pinned action and flags as the `deny` job in `ci.yml`, limited to
+      # advisories: licenses, bans and sources only change with the repository.
+      - uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2
+        with:
+          command: check
+          arguments: --all-features --locked
+          command-arguments: advisories

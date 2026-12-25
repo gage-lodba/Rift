@@ -282,6 +282,18 @@ impl Ui {
         state.offset = offset.max(0.0);
     }
 
+    /// Scroll a container just far enough that content from `top` to `top + height`
+    /// (measured from the top of its content) shows in a viewport `view_h` tall,
+    /// for keyboard focus moving onto a row that is scrolled out. Call it after
+    /// the container was drawn; it applies from the next frame.
+    pub fn scroll_into_view(&mut self, id: Id, top: f32, height: f32, view_h: f32) {
+        let offset = self.scroll_offset(id);
+        let lowest = (top + height - view_h).max(0.0);
+        if top < offset || lowest > offset {
+            self.set_scroll_offset(id, if top < offset { top } else { lowest });
+        }
+    }
+
     /// Jump a container back to the top (e.g. when switching views).
     pub fn reset_scroll(&mut self, id: Id) {
         if let Some(state) = self.scroll.get_mut(&id) {

@@ -41,6 +41,11 @@ pub(crate) fn write(writer: &mut impl Write, opcode: Opcode, payload: &Value) ->
 
 /// Write one frame whose body is already encoded. Used to send a `PING`'s
 /// payload back unchanged, whatever it was.
+///
+/// Header and body go out in a single write. Discord requires it ("The pipe
+/// expects for frames to be written in a single byte array", its
+/// `hard-mode.md`): a peer that wakes up between two writes sees a frame with a
+/// piece missing, and may never answer it.
 pub(crate) fn write_raw(writer: &mut impl Write, opcode: Opcode, body: &[u8]) -> Result<(), Error> {
     let length = u32::try_from(body.len())
         .map_err(|_| Error::Protocol("outgoing frame body is larger than u32".to_owned()))?;
@@ -50,9 +55,11 @@ pub(crate) fn write_raw(writer: &mut impl Write, opcode: Opcode, body: &[u8]) ->
         )));
     }
 
-    writer.write_all(&(opcode as u32).to_le_bytes())?;
-    writer.write_all(&length.to_le_bytes())?;
-    writer.write_all(body)?;
+    let mut frame = Vec::with_capacity(8 + body.len());
+    frame.extend_from_slice(&(opcode as u32).to_le_bytes());
+    frame.extend_from_slice(&length.to_le_bytes());
+    frame.extend_from_slice(body);
+    writer.write_all(&frame)?;
     writer.flush()?;
     Ok(())
 }
@@ -124,6 +131,28 @@ mod tests {
 
         let frame = read(&mut wire.as_slice()).expect("read");
         assert_eq!(frame.opcode, Opcode::Handshake as u32);
+        assert_eq!(frame.json().expect("a JSON body"), payload);
+    }
+
+    /// Discord's own rule for the pipe: one frame, one write.
+    #[test]
+    fn a_frame_is_sent_in_a_single_write() {
+        struct Writes(Vec<Vec<u8>>);
+        impl Write for Writes {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.push(bytes.to_vec());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let payload = json!({ "cmd": "SET_ACTIVITY" });
+        let mut writes = Writes(Vec::new());
+        write(&mut writes, Opcode::Frame, &payload).expect("write");
+        assert_eq!(writes.0.len(), 1, "header and body must not be split");
+        let frame = read(&mut writes.0[0].as_slice()).expect("a whole frame");
         assert_eq!(frame.json().expect("a JSON body"), payload);
     }
 

@@ -235,9 +235,9 @@ impl BackendHandle {
 
     /// Add a track to a playlist.
     ///
-    /// A playlist whose every track is already downloaded is treated as "kept
-    /// offline": adding a new track pulls it down too, so the playlist stays
-    /// fully available offline.
+    /// A playlist whose every track is already downloaded (or downloading right
+    /// now) is treated as "kept offline": adding a new track pulls it down too,
+    /// so the playlist stays fully available offline.
     pub fn add_to_playlist(&self, id: String, track: Track) {
         // A playlist whose every track is already downloaded is treated as "kept
         // offline": adding a new track should pull it down too, so the playlist
@@ -263,9 +263,11 @@ impl BackendHandle {
                 .find(|p| p.id == id)
                 .is_some_and(|p| {
                     !p.tracks.iter().any(|t| t.same_song(&track))
-                        && super::downloads::playlist_fully_downloaded(p, |tid| {
-                            self.inner.downloads.is_downloaded(tid)
-                        })
+                        && super::downloads::playlist_fully_downloaded(
+                            p,
+                            |tid| self.inner.downloads.is_downloaded(tid),
+                            |tid| self.inner.downloads.is_downloading(tid),
+                        )
                 });
             // Clone only on the path that actually needs the track afterwards.
             let downloaded_track = keep_offline.then(|| track.clone());

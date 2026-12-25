@@ -4,7 +4,7 @@
 use rift_types::Track;
 
 use crate::screens::cards;
-use crate::state::{fmt_total_duration, playlist_fully_downloaded, Action, State};
+use crate::state::{fmt_total_duration, Action, State};
 use crate::text::Weight;
 use crate::ui::{Color, Icon, Id, Rect, Ui};
 
@@ -13,12 +13,11 @@ use crate::ui::{Color, Icon, Id, Rect, Ui};
 // ---------------------------------------------------------------------------
 
 /// `"N songs • H hr M min"` (or `"1 song • …"`), the collection subtitle.
-pub fn collection_meta_text(tracks: &[Track]) -> String {
-    let total: u32 = tracks.iter().filter_map(|t| t.duration).sum();
+pub fn collection_meta_text(songs: usize, seconds: u32) -> String {
     format!(
         "{} • {}",
-        crate::state::songs_label(tracks.len()),
-        fmt_total_duration(total)
+        crate::state::songs_label(songs),
+        fmt_total_duration(seconds)
     )
 }
 
@@ -26,9 +25,9 @@ pub fn collection_meta_text(tracks: &[Track]) -> String {
 pub const COLLECTION_META_H: f32 = 17.0;
 
 /// Draw the `.collection-meta` line. Returns the y below it.
-pub fn collection_meta(ui: &mut Ui, x: f32, y: f32, w: f32, tracks: &[Track]) -> f32 {
+pub fn collection_meta(ui: &mut Ui, x: f32, y: f32, w: f32, songs: usize, seconds: u32) -> f32 {
     let theme = ui.theme().clone();
-    let text = collection_meta_text(tracks);
+    let text = collection_meta_text(songs, seconds);
     ui.text(
         Rect::new(x, y, w, COLLECTION_META_H),
         &text,
@@ -121,14 +120,7 @@ pub(crate) fn blocked_by_other_playlist(
     tracks: &[Track],
     source: Option<&str>,
 ) -> bool {
-    let own = source.and_then(|s| s.strip_prefix("playlist:"));
-    state.library.playlists.iter().any(|p| {
-        Some(p.id.as_str()) != own
-            && playlist_fully_downloaded(p, &state.downloads.downloaded)
-            && p.tracks
-                .iter()
-                .any(|pt| tracks.iter().any(|t| t.id == pt.id || t.same_song(pt)))
-    })
+    state.pinned_by_other_playlist(tracks, source)
 }
 
 /// `.play-all` / `.head-btn` height: 8 px padding + 19 px line + 8 px.
@@ -219,20 +211,16 @@ pub fn head_actions(
     }
 
     // ---- Download button ----
-    // Count against the existing id sets; the id list is only built when the
-    // button is actually pressed (it used to clone every track id per frame).
+    // The id list is only built when the button is actually pressed (it used to
+    // clone every track id per frame).
     let total = head.tracks.len();
-    let done = head
-        .tracks
-        .iter()
-        .filter(|track| state.downloads.downloaded.contains(&track.id))
-        .count();
-    let active = head
-        .tracks
-        .iter()
-        .filter(|track| state.downloads.downloading.contains(&track.id))
-        .count();
-    let pinned = blocked_by_other_playlist(state, head.tracks, head.source);
+    let totals = state.collection_totals(head.tracks, head.source);
+    let (done, active) = (totals.downloaded, totals.downloading);
+    // Only the "Downloaded" state offers a removal that could be blocked.
+    let pinned = active == 0
+        && total > 0
+        && done >= total
+        && blocked_by_other_playlist(state, head.tracks, head.source);
     let dl_state = download_head_state(total, done, active, pinned);
     let dl_label = dl_state.label();
     let dl_text_w = ui.text_width(&dl_label, &cards::style(14.0, Weight::SemiBold, theme.text));

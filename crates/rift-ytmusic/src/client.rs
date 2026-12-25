@@ -435,9 +435,9 @@ enum Attempt {
 /// substituted under `cfg(test)`, as with [`MAX_RESPONSE_BYTES`] — so the retry
 /// paths run at loopback speed.
 #[cfg(not(test))]
-const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(400);
+pub(crate) const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(400);
 #[cfg(test)]
-const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(5);
+pub(crate) const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(5);
 
 /// Whether sending the same request again could plausibly go differently.
 ///
@@ -462,7 +462,7 @@ const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(5);
 ///
 /// An oversized or non-JSON answer is not transient: the server sent it on
 /// purpose and will send it again.
-fn is_transient(error: &Error) -> bool {
+pub(crate) fn is_transient(error: &Error) -> bool {
     match error {
         Error::Http(error) => match error.status() {
             Some(status) => is_transient_status(status.as_u16()),
@@ -2272,6 +2272,36 @@ mod tests {
             CLIENT_VERSION
         );
         assert_eq!(home_requests(fake) - before, 2);
+    }
+
+    /// One dropped connection during the version scrape costs nobody the real
+    /// version. The fallback is an old version the server refuses with a 400,
+    /// which is final, so every request waiting on the scrape used to fail.
+    #[tokio::test]
+    async fn a_dropped_client_version_scrape_is_repeated_once_for_every_waiter() {
+        let _gate = visitor_gate().await;
+        let fake = server();
+        let _fresh = context::FreshClientVersionCache::install();
+        HOME_HANG_UPS.store(1, std::sync::atomic::Ordering::SeqCst);
+
+        let http = reqwest::Client::builder().build().expect("http client");
+        let before = home_requests(fake);
+        let versions = tokio::join!(
+            context::client_version(&http, FIREFOX_USER_AGENT),
+            context::client_version(&http, FIREFOX_USER_AGENT),
+            context::client_version(&http, FIREFOX_USER_AGENT),
+        );
+        assert_eq!(
+            HOME_HANG_UPS.swap(0, std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the planned hang-up must have been spent on the scrape"
+        );
+        assert_eq!([versions.0, versions.1, versions.2], [CLIENT_VERSION; 3]);
+        assert_eq!(
+            home_requests(fake) - before,
+            2,
+            "the dropped scrape and one repeat, shared by all three"
+        );
     }
 
     /// The same for the visitor id, where a failed fetch is an error rather

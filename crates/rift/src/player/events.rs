@@ -115,9 +115,9 @@ fn apply_position_tick(
         return None;
     }
     core.position = position;
-    // Arm a crossfade once, when the track is within the overlap window of its
-    // end. The rule (repeat-one excluded, keyed by generation so it fires at most
-    // once per track, never while a prefetch is in flight) is
+    // Arm a crossfade when the track comes within `PREFETCH_LEAD` of the overlap
+    // window at its end. The rule (repeat-one excluded, keyed by generation so it
+    // does not fire on every tick, never while a prefetch is in flight) is
     // `should_arm_crossfade`, where it is unit-tested.
     let armed = should_arm_crossfade(core, position);
     Some((core.duration, armed))
@@ -186,8 +186,9 @@ pub(crate) async fn event_loop(backend: Arc<BackendInner>, mut rx: UnboundedRece
                     continue;
                 };
                 backend.emit(BackendEvent::Progress(Progress { position, duration }));
+                backend.player.ticked.notify_waiters();
                 if crossfade {
-                    debug!("nearing track end, starting crossfade");
+                    debug!("nearing track end, preparing the crossfade");
                     begin_crossfade(&backend);
                 }
             }

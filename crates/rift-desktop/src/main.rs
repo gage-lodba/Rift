@@ -16,12 +16,15 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod pacing;
+
 #[cfg(any(debug_assertions, feature = "preview"))]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use pacing::{FramePacer, FRAME_INTERVAL};
 use rift_desktop::app::{App, WindowCommand};
 use rift_desktop::controller::Controller;
 use rift_desktop::gfx;
@@ -389,10 +392,8 @@ struct NativeApp {
     /// that fails every frame logs a line every few seconds, not sixty a second.
     render_failures: u32,
     last_render_error_log: Option<Instant>,
-    /// The last frame put nothing on screen (minimized window, or the renderer
-    /// failed). Presenting is what paces the loop to the display, so without a
-    /// present the loop is paced by [`FRAME_INTERVAL`] instead of spinning.
-    unpresented: bool,
+    /// Decides when the next frame is due and whether it needs drawing.
+    pacer: FramePacer,
     last_cursor: Option<CursorIcon>,
     /// Mouse position in physical px, for edge hit-testing. `None` until the
     /// window has reported a cursor position: before that, `(0, 0)` would look
@@ -428,7 +429,7 @@ impl NativeApp {
             device_lost: false,
             render_failures: 0,
             last_render_error_log: None,
-            unpresented: false,
+            pacer: FramePacer::new(Instant::now()),
             last_cursor: None,
             mouse_physical: None,
             window_state,
@@ -592,7 +593,7 @@ impl NativeApp {
         };
         let now = self.started.elapsed().as_secs_f64();
         self.input.time = now;
-        self.input.delta_time = self.last_frame.elapsed().as_secs_f32().clamp(0.0, 0.1);
+        self.input.delta_time = self.pacer.delta_time(self.last_frame.elapsed());
         self.last_frame = Instant::now();
         let scale = window.scale_factor() as f32;
         let size = window.inner_size();
@@ -613,12 +614,21 @@ impl NativeApp {
         app.state.window_maximized = window.is_maximized();
         let paint = app.frame(self.input.clone());
         sync_ime_cursor(window, app.ime_cursor_area(), &mut self.last_ime_area);
-        let rendered = renderer.frame(&paint);
-        // A zero-sized (minimized) window returns `Ok` without presenting, and
-        // a failed frame presents nothing either.
-        self.unpresented = rendered.is_err() || size.width == 0 || size.height == 0;
+        let rendered = if self.pacer.needs_present(&paint, Instant::now()) {
+            let rendered = renderer.frame(&paint);
+            if frame_was_presented(&rendered) {
+                self.pacer.presented(paint, Instant::now());
+            } else {
+                self.pacer.not_presented();
+            }
+            Some(rendered)
+        } else {
+            // The same picture is already on screen.
+            None
+        };
         match rendered {
-            Ok(()) => {
+            None | Some(Ok(gfx::FrameOutcome::Skipped)) => {}
+            Some(Ok(gfx::FrameOutcome::Presented)) => {
                 self.render_failures = 0;
                 if !self.first_frame_logged {
                     self.first_frame_logged = true;
@@ -628,7 +638,7 @@ impl NativeApp {
                     );
                 }
             }
-            Err(error) => {
+            Some(Err(error)) => {
                 self.render_failures = self.render_failures.saturating_add(1);
                 let since_last_log = self.last_render_error_log.map(|at| at.elapsed());
                 if render_error_log_due(self.render_failures, since_last_log) {
@@ -684,13 +694,14 @@ impl NativeApp {
         if pointer_handed_to_os {
             apply_pointer_grab_lost(&mut self.input);
         }
-        // Chain the next frame directly only when this one was presented: the
-        // present blocks on the display, which is the loop's pacing. Without it
-        // (minimized, or the renderer failing) an immediate redraw would run
-        // tick + a full UI build flat out — a pegged core, and one
-        // `render failed` log line per iteration — so `about_to_wait` paces
-        // those frames on its timer instead.
-        if !self.unpresented {
+        // Chain the next frame directly only while the display paces the loop
+        // (presenting blocks on it). Every other frame is `about_to_wait`'s, on a
+        // timer: a picture at rest, an animation nobody is interacting with, and
+        // above all a frame that was not presented, where an immediate redraw
+        // would run tick + a full UI build flat out — a pegged core, and one
+        // `render failed` log line per iteration.
+        if self.pacer.interval(Instant::now()).is_zero() {
+            self.pacer.asking();
             window.request_redraw();
         }
     }
@@ -787,6 +798,20 @@ impl ApplicationHandler for NativeApp {
         if window.id() != window_id {
             return;
         }
+        let now = Instant::now();
+        if matches!(event, WindowEvent::RedrawRequested) {
+            self.pacer.redrawing(now);
+        } else {
+            // Any other event can change what the window shows, or means that
+            // somebody is using it. The redraw is asked for right here because
+            // `about_to_wait` does not run while Windows moves or resizes the
+            // window; a frame that did not present still waits for its timer.
+            self.pacer.wake(now);
+            if self.pacer.interval(now).is_zero() {
+                self.pacer.asking();
+                window.request_redraw();
+            }
+        }
         match event {
             // Every way out (the OS close request here, the titlebar's own
             // Close button, a fatal startup error) ends in `exiting`, which
@@ -812,7 +837,6 @@ impl ApplicationHandler for NativeApp {
                 let scale = window.scale_factor();
                 self.input.mouse_pos = ((position.x / scale) as f32, (position.y / scale) as f32);
                 self.input.mouse_in_window = true;
-                window.request_redraw();
             }
             WindowEvent::CursorEntered { .. } => {
                 self.input.mouse_in_window = true;
@@ -827,7 +851,6 @@ impl ApplicationHandler for NativeApp {
                 // to the UI even near the edge (the old window behaved the same).
                 if pressed && button == MouseButton::Left {
                     if let Some(edge) = self.edge_at(&window) {
-                        window.request_redraw();
                         if run_resize(&window, edge) {
                             self.input.mouse_left_pressed = false;
                             return;
@@ -863,10 +886,7 @@ impl ApplicationHandler for NativeApp {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let (dx, dy) = match delta {
-                    MouseScrollDelta::LineDelta(x, y) => (x * 40.0, y * 40.0),
-                    MouseScrollDelta::PixelDelta(pos) => (pos.x as f32, pos.y as f32),
-                };
+                let (dx, dy) = scroll_delta(delta, window.scale_factor());
                 self.input.scroll.0 += dx;
                 self.input.scroll.1 += dy;
             }
@@ -925,37 +945,36 @@ impl ApplicationHandler for NativeApp {
                     apply_focus_lost(&mut self.input);
                 }
             }
-            WindowEvent::Occluded(false) => window.request_redraw(),
             _ => {}
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // ~60 fps while visible; the UI is cheap and animations/toasts need a
-        // steady clock. When occluded, winit stops delivering RedrawRequested.
-        //
-        // No frames also means nothing drains the backend's event channel or
-        // runs the reachability probe (both live in `App::tick`), so a hidden
-        // window would let hours of progress/queue/library events pile up and
-        // replay them in one burst when it is shown again. Tick on a slow
-        // timer whenever the frame path has not done it recently.
+        // When occluded, winit stops delivering RedrawRequested. No frames means
+        // nothing drains the backend's event channel or runs the reachability
+        // probe (both live in `App::tick`), so a hidden window would let hours of
+        // progress/queue/library events pile up and replay them in one burst when
+        // it is shown again. Tick on a slow timer whenever the frame path has not
+        // done it recently.
         if hidden_tick_due(self.last_tick.elapsed()) {
             if let Some(app) = self.app.as_mut() {
                 app.tick();
             }
             self.last_tick = Instant::now();
         }
-        let since_last_frame = self.last_frame.elapsed();
-        if redraw_due(self.unpresented, since_last_frame) {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + FRAME_INTERVAL));
+        self.pacer.timer_ran();
+        let now = Instant::now();
+        let interval = self.pacer.interval(now);
+        let remaining = interval.saturating_sub(self.last_frame.elapsed());
+        if remaining.is_zero() {
             if let Some(window) = &self.window {
+                self.pacer.asking();
                 window.request_redraw();
             }
+            // Asked again after this if no frame comes (a hidden window).
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + interval.max(FRAME_INTERVAL)));
         } else {
-            // Unpresented frames: sleep out the rest of the interval.
-            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + FRAME_INTERVAL.saturating_sub(since_last_frame),
-            ));
+            event_loop.set_control_flow(ControlFlow::WaitUntil(now + remaining));
         }
     }
 
@@ -1030,16 +1049,12 @@ fn hidden_tick_due(since_last_tick: Duration) -> bool {
     since_last_tick >= HIDDEN_TICK_INTERVAL
 }
 
-/// The loop's frame interval when the display is not pacing it (~60 fps).
-const FRAME_INTERVAL: Duration = Duration::from_millis(16);
-
-/// Whether `about_to_wait` should request a redraw now.
-///
-/// While frames are being presented the answer is always yes (the present
-/// itself is the throttle). Once a frame went unpresented, a redraw is only due
-/// when a full [`FRAME_INTERVAL`] has passed since the last one.
-fn redraw_due(unpresented: bool, since_last_frame: Duration) -> bool {
-    !unpresented || since_last_frame >= FRAME_INTERVAL
+/// Whether the display is pacing the loop, i.e. whether this frame reached it.
+/// A minimised window, a swapchain that has to be rebuilt first and a failed
+/// frame all leave the loop unpaced; treating any of them as presented redraws
+/// flat out on a full CPU core.
+fn frame_was_presented(rendered: &anyhow::Result<gfx::FrameOutcome>) -> bool {
+    matches!(rendered, Ok(gfx::FrameOutcome::Presented))
 }
 
 fn logical_viewport(window: &Window, size: PhysicalSize<u32>) -> Rect {
@@ -1185,6 +1200,18 @@ fn map_key(key: &WinitKey) -> Option<Key> {
     })
 }
 
+/// A wheel or touchpad delta in logical px, the unit of [`InputState::scroll`].
+///
+/// A wheel notch is a fixed 40 logical px. A touchpad reports *physical* pixels,
+/// so it is divided by the scale like the pointer position; passed through
+/// as-is, content moved twice as far as the fingers on a 200% display.
+fn scroll_delta(delta: MouseScrollDelta, scale: f64) -> (f32, f32) {
+    match delta {
+        MouseScrollDelta::LineDelta(x, y) => (x * 40.0, y * 40.0),
+        MouseScrollDelta::PixelDelta(pos) => ((pos.x / scale) as f32, (pos.y / scale) as f32),
+    }
+}
+
 /// Drop in-flight input when the window loses focus.
 ///
 /// The OS releases held keys/buttons while we are not focused, so their release
@@ -1269,6 +1296,26 @@ fn native_window_handle(window: &Window) -> Option<isize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a frame that reached the display may chain the next one directly.
+    #[test]
+    fn a_frame_that_was_not_presented_does_not_pace_the_loop() {
+        assert!(frame_was_presented(&Ok(gfx::FrameOutcome::Presented)));
+        assert!(!frame_was_presented(&Ok(gfx::FrameOutcome::Skipped)));
+        assert!(!frame_was_presented(&Err(anyhow::anyhow!("surface lost"))));
+    }
+
+    /// A touchpad must scroll the same logical distance at every display scale;
+    /// a wheel notch does not depend on the scale at all.
+    #[test]
+    fn touchpad_scrolling_is_converted_to_logical_pixels() {
+        let pixels = |x, y| MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(x, y));
+        assert_eq!(scroll_delta(pixels(10.0, -30.0), 1.0), (10.0, -30.0));
+        assert_eq!(scroll_delta(pixels(20.0, -60.0), 2.0), (10.0, -30.0));
+        let notch = MouseScrollDelta::LineDelta(0.0, -1.0);
+        assert_eq!(scroll_delta(notch, 1.0), scroll_delta(notch, 2.0));
+        assert_eq!(scroll_delta(notch, 2.0), (0.0, -40.0));
+    }
 
     /// Focus loss releases held buttons/keys eagerly but must not fake a release
     /// edge (the UI clears its own latch from `focus_lost` instead).
@@ -1390,19 +1437,6 @@ mod tests {
             centered_on_monitor((1920.0, 0.0), (800.0, 600.0), window),
             (1920.0, 0.0)
         );
-    }
-
-    /// A presented frame is paced by the display, so the next one is always
-    /// due; an unpresented one (minimized, renderer failing) must wait out the
-    /// frame interval instead of spinning the loop.
-    #[test]
-    fn unpresented_frames_are_paced_by_the_timer() {
-        assert!(redraw_due(false, Duration::ZERO));
-        assert!(redraw_due(false, Duration::from_millis(3)));
-        assert!(!redraw_due(true, Duration::ZERO));
-        assert!(!redraw_due(true, FRAME_INTERVAL - Duration::from_millis(1)));
-        assert!(redraw_due(true, FRAME_INTERVAL));
-        assert!(redraw_due(true, Duration::from_secs(1)));
     }
 
     /// Shortcut chords do not type, but the two "third level" mechanisms do:

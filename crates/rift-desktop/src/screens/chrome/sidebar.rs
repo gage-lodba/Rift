@@ -395,6 +395,7 @@ pub fn sidebar(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, rect: 
         order.push(from);
     }
     let content_h = (playlist_count as f32 + 1.0) * PLAYLIST_PITCH + PLAYLIST_LIST_PAD_BOTTOM;
+    let mut keyboard_target: Option<usize> = None;
     ui.scroll_area(scroll_id, region, content_h, |ui, content| {
         let content_top = content.y;
         for i in order {
@@ -460,6 +461,7 @@ pub fn sidebar(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, rect: 
                     None
                 };
                 if let Some(target) = target {
+                    keyboard_target = Some(target);
                     actions.push(Action::MovePlaylist {
                         from: i,
                         to: target,
@@ -559,6 +561,16 @@ pub fn sidebar(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, rect: 
             }
         }
     });
+    // Follow a row moved by keyboard: one that leaves the viewport is no longer
+    // drawn, which would drop its focus.
+    if let Some(target) = keyboard_target {
+        ui.scroll_into_view(
+            scroll_id,
+            target as f32 * PLAYLIST_PITCH,
+            PLAYLIST_PITCH,
+            region.h,
+        );
+    }
 
     // Plain clicks still navigate. Only a committed move, a drag that started
     // this frame or a focus-loss cancel swallows the frame's click.

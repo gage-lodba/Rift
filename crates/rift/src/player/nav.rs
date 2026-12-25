@@ -28,9 +28,9 @@ pub(crate) fn cycle_repeat(core: &mut PlayerCore) -> RepeatMode {
         One => Off,
     };
     core.repeat = next;
-    // A crossfade draws its target within `crossfade` seconds of the track's end
-    // and pins it in `pending_next`, which the end-of-track path reuses without
-    // consulting the repeat mode. Changing modes therefore invalidates the
+    // A crossfade draws its target shortly before the track's end and pins it in
+    // `pending_next`, which the end-of-track path reuses without consulting the
+    // repeat mode. Changing modes therefore invalidates the
     // prefetch: under repeat-one it would drag playback onto another track and
     // skip the repeat the user just asked for. Dropping the pick costs a hard cut
     // instead of a crossfade (the same trade the other stale-pick paths make) and
@@ -135,6 +135,7 @@ enum Drawn {
 pub(crate) fn reserve_next(core: &mut PlayerCore) -> Option<usize> {
     let (next, drawn) = draw_next(core, false)?;
     core.pending_next = Some(next);
+    core.reservation = core.reservation.wrapping_add(1);
     // A consumed pin (only if one was already set) keeps the flag its own
     // reservation recorded.
     if drawn != Drawn::Pinned {
@@ -158,10 +159,16 @@ pub(crate) fn reserve_next(core: &mut PlayerCore) -> Option<usize> {
 /// returns to the playing track, and an entry the reservation appended leaves
 /// the history (back into the draw pool); an older entry it merely stepped onto
 /// stays, so Next still replays forward into it.
+///
+/// The watcher is un-armed as well. The pick is reserved well before the overlap
+/// starts ([`super::playback::PREFETCH_LEAD`]), so a queue edit in that time has
+/// to leave room for a new reservation or the transition would lose its
+/// crossfade.
 pub(crate) fn release_pending_pick(core: &mut PlayerCore) {
     let Some(pick) = core.pending_next.take() else {
         return;
     };
+    core.crossfade_armed_for = None;
     let appended = std::mem::take(&mut core.pending_next_appended);
     if !core.shuffle {
         return;

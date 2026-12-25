@@ -39,7 +39,6 @@ Thumbs.db
 
 # rustypipe cache/reports
 rustypipe_reports/
-/CLAUDE.md
 
 # Local Vulkano probe / scratch space
 /scratch/

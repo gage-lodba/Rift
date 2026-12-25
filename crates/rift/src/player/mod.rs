@@ -25,6 +25,8 @@ pub(crate) use nav::{
     cycle_repeat, play_next, play_prev, seek, stop, toggle_playback, toggle_shuffle, transport,
     SeekTo, TransportIntent,
 };
+#[cfg(test)]
+pub(crate) use playback::begin_crossfade;
 pub(crate) use playback::play_index;
 pub(crate) use queue::{
     append_tracks, insert_next, move_in_queue, remove_from_queue, AddOutcome, RemoveOutcome,

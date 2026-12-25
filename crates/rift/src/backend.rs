@@ -518,6 +518,7 @@ impl RiftBackend {
             persist: Persister::spawn(),
             last_session: Mutex::new(None),
             prefetched: Mutex::new(crate::player::PrefetchSlot::default()),
+            ticked: tokio::sync::Notify::new(),
         });
         debug!("startup: http client (TLS) +{:.1} ms", elapsed_ms());
 
@@ -1296,6 +1297,110 @@ mod tests {
             library.data.liked.is_empty() && library.data.playlists.is_empty(),
             "the data directory must stay parsable across shutdown"
         );
+    }
+
+    /// The crossfade prefetch as it really runs: the bytes are fetched ahead of
+    /// time and parked, nothing is handed to the audio thread before the overlap
+    /// window opens (also across a pause), and once it opens they are handed over.
+    #[test]
+    fn a_crossfade_prefetch_waits_for_its_window() {
+        use rift_types::{PlaybackState, Track};
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        if skip_headless_windows_ci() {
+            return;
+        }
+        let _backend_guard = BACKEND_TEST_LOCK.lock_safe();
+
+        let dir = crate::util::testing::TempDir::new("backend-crossfade-window");
+        let (backend, _events) =
+            RiftBackend::new(BackendConfig::new().with_data_dir(dir.path().to_path_buf()))
+                .expect("the backend must start without a window or a network");
+        let inner = &backend.handle.inner;
+        // An offline copy keeps the fetch off the network. It is not real audio:
+        // the hand-over is what is under test, not the decode that follows.
+        std::fs::create_dir_all(&inner.downloads.dir).expect("downloads dir");
+        std::fs::write(inner.downloads.dir.join("next.m4a"), b"not audio").expect("seed");
+
+        let track = |id: &str| Track {
+            id: id.to_owned(),
+            title: id.to_owned(),
+            artist: String::new(),
+            artists: Vec::new(),
+            album: None,
+            album_id: None,
+            duration: None,
+            cover: String::new(),
+        };
+        let player = &inner.player;
+        {
+            let mut core = player.core.lock_safe();
+            core.queue = vec![track("now"), track("next")];
+            core.current = Some(0);
+            core.state = PlaybackState::Playing;
+            core.duration = 200.0;
+            core.position = 176.0;
+            core.crossfade = 10.0;
+        }
+        let parked = || {
+            let mut slot = player.prefetched.lock_safe();
+            let ready = slot.take_for("next");
+            if let Some((data, duration)) = ready {
+                slot.keep("next", data, duration);
+                return true;
+            }
+            false
+        };
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done() {
+                assert!(Instant::now() < deadline, "timed out waiting until {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        let token = player.crossfade_epoch.load(Ordering::SeqCst);
+        crate::player::begin_crossfade(inner);
+        wait_for("the bytes are parked", &parked);
+
+        // Outside the window, and inside it but paused: several polls long.
+        std::thread::sleep(Duration::from_millis(350));
+        {
+            let mut core = player.core.lock_safe();
+            core.state = PlaybackState::Paused;
+            core.position = 195.0;
+        }
+        std::thread::sleep(Duration::from_millis(350));
+        assert!(parked(), "still waiting");
+        assert_eq!(
+            player.crossfade_epoch.load(Ordering::SeqCst),
+            token,
+            "no crossfade command was sent"
+        );
+        assert_eq!(player.core.lock_safe().pending_next, Some(1));
+
+        // Resumed: the first position tick wakes the waiting crossfade.
+        let (play_id, seek_epoch) = {
+            let mut core = player.core.lock_safe();
+            core.state = PlaybackState::Playing;
+            (core.generation, core.seek_epoch)
+        };
+        std::thread::sleep(Duration::from_millis(350));
+        assert!(parked(), "nothing polls during a pause");
+        let (ticks, rx) = tokio::sync::mpsc::unbounded_channel();
+        inner
+            .runtime
+            .spawn(crate::player::event_loop(Arc::clone(inner), rx));
+        ticks
+            .send(crate::audio::AudioEvent::Position(
+                195.2, play_id, seek_epoch,
+            ))
+            .expect("the event loop runs");
+        wait_for("the crossfade command is sent", &|| {
+            player.crossfade_epoch.load(Ordering::SeqCst) > token
+        });
+        assert!(!parked(), "the bytes went with the command");
     }
 
     /// A normal quit must not lose the last user changes, and it is the

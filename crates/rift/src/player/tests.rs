@@ -9,9 +9,9 @@ use super::nav::{
     SeekTo, TransportIntent, TransportStep,
 };
 use super::playback::{
-    byline, claim_play, commit_crossfade, crossfade_hold, crossfade_play_id, is_current_generation,
-    prepare_play_index, preseed_duration, should_arm_crossfade, should_skip_after_failure,
-    CrossfadeHold, MAX_CONSECUTIVE_FAILURES,
+    byline, claim_play, commit_crossfade, crossfade_fade, crossfade_hold, crossfade_play_id,
+    is_current_generation, prefetch_hold, prepare_play_index, preseed_duration,
+    should_arm_crossfade, should_skip_after_failure, CrossfadeHold, MAX_CONSECUTIVE_FAILURES,
 };
 use super::queue::{
     append_tracks, insert_next, move_in_queue, remove_from_queue, AddOutcome, RemoveOutcome,
@@ -2345,6 +2345,104 @@ fn crossfade_arms_once_inside_the_overlap_window() {
     assert!(should_arm_crossfade(&mut core, 195.0));
 }
 
+/// The next track starts downloading before the overlap window opens, and the
+/// fade itself waits for the window. Fetching only once it was open cut the
+/// outgoing track off mid-fade.
+#[test]
+fn the_next_track_is_fetched_before_the_fade_is_due() {
+    let mut core = crossfade_core(); // 200 s long, 10 s crossfade
+    core.position = 176.0;
+    assert!(should_arm_crossfade(&mut core, 176.0), "24 s left: fetch");
+    core.pending_next = Some(1);
+    assert_eq!(
+        crossfade_hold(&core, core.generation, 1),
+        CrossfadeHold::OutsideWindow,
+        "but do not fade yet"
+    );
+    core.position = 190.0;
+    assert_eq!(
+        crossfade_hold(&core, core.generation, 1),
+        CrossfadeHold::None
+    );
+    assert_eq!(crossfade_fade(&core).as_secs_f64(), 10.0);
+
+    // A download that only finished with 4 s left fades over those 4 s.
+    core.position = 196.0;
+    assert_eq!(crossfade_fade(&core).as_secs_f64(), 4.0);
+
+    // Crossfade switched off meanwhile: the window never opens.
+    core.crossfade = 0.0;
+    assert_eq!(
+        crossfade_hold(&core, core.generation, 1),
+        CrossfadeHold::OutsideWindow
+    );
+}
+
+/// The reported bug: with a 12 s crossfade a 10 s interlude was faded out from
+/// its first moment, while still fading in. The overlap is at most half a track.
+#[test]
+fn a_short_track_is_not_crossfaded_away() {
+    let mut core = crossfade_core();
+    core.crossfade = 12.0;
+    core.duration = 10.0;
+    core.pending_next = Some(1);
+    for (position, hold) in [
+        (0.2, CrossfadeHold::OutsideWindow),
+        (4.9, CrossfadeHold::OutsideWindow),
+        (5.0, CrossfadeHold::None),
+    ] {
+        core.position = position;
+        assert_eq!(
+            crossfade_hold(&core, core.generation, 1),
+            hold,
+            "{position}"
+        );
+    }
+    assert_eq!(crossfade_fade(&core).as_secs_f64(), 5.0);
+}
+
+/// A queue edit after the pick was reserved must not cost the transition its
+/// crossfade, nor let the prefetch it dropped act on the pick that replaces it —
+/// even when both sit at the same index.
+#[test]
+fn an_edit_after_the_reservation_makes_room_for_a_new_one() {
+    let mut core = crossfade_core();
+    core.queue.push(dummy_track(2));
+    assert!(should_arm_crossfade(&mut core, 180.0));
+    let first = reserve_next(&mut core).expect("a pick");
+    let first_reservation = core.reservation;
+    assert_eq!(first, 1);
+
+    remove_from_queue(&mut core, 1);
+    assert_eq!(core.pending_next, None);
+    assert!(should_arm_crossfade(&mut core, 180.2), "armed again");
+    let second = reserve_next(&mut core).expect("a pick");
+    assert_eq!(second, first, "the same index, another track");
+
+    core.position = 195.0;
+    let generation = core.generation;
+    assert_eq!(
+        prefetch_hold(&core, generation, first, first_reservation),
+        CrossfadeHold::Stale
+    );
+    assert_eq!(
+        prefetch_hold(&core, generation, second, core.reservation),
+        CrossfadeHold::None
+    );
+}
+
+/// The last track found nothing to fade into; a track added after that is found.
+#[test]
+fn a_track_added_near_the_end_of_the_queue_still_gets_a_crossfade() {
+    let mut core = crossfade_core();
+    core.queue.truncate(1);
+    assert!(should_arm_crossfade(&mut core, 180.0));
+    assert_eq!(reserve_next(&mut core), None);
+    append_tracks(&mut core, vec![dummy_track(1)]);
+    assert!(should_arm_crossfade(&mut core, 180.2));
+    assert_eq!(reserve_next(&mut core), Some(1));
+}
+
 /// Every reason the watcher must *not* start a crossfade.
 #[test]
 fn crossfade_does_not_arm_when_it_cannot_apply() {
@@ -2433,7 +2531,7 @@ fn a_crossfade_defers_while_paused_or_outside_the_overlap_window() {
     core.position = 50.0;
     assert_eq!(
         crossfade_hold(&core, generation, 1),
-        CrossfadeHold::LeftWindow
+        CrossfadeHold::OutsideWindow
     );
 
     core.position = 195.0;

@@ -58,6 +58,12 @@ impl Ui {
         let mut last_boundary = 0usize;
         let mut last_width = 0.0f32;
         for (idx, ch) in text.char_indices() {
+            // An invisible character is drawn with no width, so it must not
+            // count here either, and belongs to the character before it: a click
+            // next to "❤️" lands after the whole thing, not inside it.
+            let Some(advance) = self.fonts_mut().advance(ch, style) else {
+                continue;
+            };
             if idx > 0 && width >= x {
                 // Pick whichever boundary is closer.
                 return if (width - x) < (x - last_width) {
@@ -72,7 +78,7 @@ impl Ui {
             // and no tracking (the field is single-line, but the bound text
             // can contain them).
             if ch != '\n' && ch != '\r' {
-                width += self.fonts_mut().advance(ch, style) + spacing;
+                width += advance + spacing;
             }
         }
         // The loop only compares a boundary once the *next* character starts,

@@ -183,6 +183,7 @@ pub fn layer(ui: &mut Ui, actions: &mut Vec<Action>) -> bool {
     // below can tell "outside the menu" from "on a row".
     let mut card_rect: Option<Rect> = None;
 
+    let focus_before = ui.focused_id();
     let result = ui.popup(
         state.id,
         state.anchor,
@@ -272,8 +273,14 @@ pub fn layer(ui: &mut Ui, actions: &mut Vec<Action>) -> bool {
                                             MENU_ITEM_HEIGHT,
                                         );
                                         // Rows scrolled out of the viewport are
-                                        // neither painted nor clickable.
+                                        // neither painted nor clickable, but the
+                                        // keyboard still works on them.
                                         if r.bottom() <= view.y || r.y >= view.bottom() {
+                                            let id = entry_id.with(oi as u64);
+                                            if ui.menu_item_offscreen(r, id) {
+                                                hit = Some(action.clone());
+                                                ui.close_popup();
+                                            }
                                             continue;
                                         }
                                         let resp = ui.menu_item_with_id(
@@ -324,6 +331,24 @@ pub fn layer(ui: &mut Ui, actions: &mut Vec<Action>) -> bool {
         return false;
     }
 
+    // The arrow keys moved to another option: bring it into view. Only on a
+    // change, so the wheel can still scroll the focused option away.
+    if let (Some(idx), true) = (state.expanded, ui.focused_id() != focus_before) {
+        if let Some(Entry::Sub { options, .. }) = state.entries.get(idx) {
+            let entry_id = state.id.with(("entry", idx as u64));
+            let focused =
+                (0..options.len()).find(|oi| ui.focused_id() == Some(entry_id.with(*oi as u64)));
+            if let Some(oi) = focused {
+                ui.scroll_into_view(
+                    options_scroll_id(state.id, idx),
+                    oi as f32 * MENU_ITEM_HEIGHT,
+                    MENU_ITEM_HEIGHT,
+                    options.len().min(SUBMENU_MAX_VISIBLE) as f32 * MENU_ITEM_HEIGHT,
+                );
+            }
+        }
+    }
+
     if let Some(expanded) = toggle {
         // A freshly expanded submenu starts at its first option, not wherever a
         // previous expansion was left scrolled.
@@ -340,7 +365,7 @@ pub fn layer(ui: &mut Ui, actions: &mut Vec<Action>) -> bool {
 }
 
 /// The scroll container id of entry `idx`'s expanded option list.
-fn options_scroll_id(menu: Id, idx: usize) -> Id {
+pub(super) fn options_scroll_id(menu: Id, idx: usize) -> Id {
     menu.with(("entry-options", idx as u64))
 }
 

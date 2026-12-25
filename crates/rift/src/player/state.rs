@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use rift_types::{PlaybackState, QueueSnapshot, RepeatMode, Track};
 use rift_ytmusic::Client;
+use tokio::sync::{oneshot, Notify};
 use tracing::warn;
 
 use crate::audio::AudioCmd;
@@ -46,6 +47,10 @@ pub struct PlayerCore {
     /// Generation a crossfade has already been triggered for, so the position
     /// watcher fires at most once per track.
     pub crossfade_armed_for: Option<u64>,
+    /// Generation whose crossfade target turned out not to decode. Adding a track
+    /// to the queue re-arms the watcher, but not for this one: it would draw the
+    /// same broken target, download it again and repeat the error.
+    pub crossfade_failed_for: Option<u64>,
     /// Next index drawn ahead of time by a crossfade. Consumed exactly once by
     /// whichever advance happens first — the crossfade commit or a natural
     /// end-of-track — so the (possibly random, under shuffle) pick isn't drawn
@@ -58,6 +63,11 @@ pub struct PlayerCore {
     /// `nav::release_pending_pick` reads it to undo exactly what the
     /// reservation did when the pin is dropped without playing.
     pub pending_next_appended: bool,
+    /// Number of the newest reservation, bumped by `nav::reserve_next`. A
+    /// prefetch keeps the number it was started for: a queue edit can drop its
+    /// pick and a later tick reserve the *same index* for another track, and
+    /// index and generation alone would let the old prefetch act on the new pin.
+    pub reservation: u64,
     /// Bumped by every seek. A crossfade commit that sees a newer value knows a
     /// seek landed while the audio thread was decoding the target, so the bar
     /// must show the seek target rather than being reset to zero.
@@ -86,44 +96,114 @@ impl Default for PlayerCore {
             failures: 0,
             crossfade: 0.0,
             crossfade_armed_for: None,
+            crossfade_failed_for: None,
             pending_next: None,
             pending_next_appended: false,
+            reservation: 0,
             seek_epoch: 0,
             seek_target: 0.0,
         }
     }
 }
 
-/// A track a crossfade prefetch downloaded in full but could not hand to the
-/// audio thread — playback was paused, or the position had left the overlap
-/// window — kept for the hard cut that follows.
+/// A track a crossfade prefetch downloaded in full, kept until the overlap
+/// window opens. Whichever start comes first takes it from here: the crossfade,
+/// or a hard cut (Next, a natural end the window never opened for).
 ///
 /// One slot, because there is only ever one "next" track. Without it the bytes
 /// were dropped and the same track was downloaded again a few seconds later,
-/// at the very moment the listener is waiting for it to start.
+/// at the very moment the listener is waiting for it to start. A download that is
+/// still running is listed too, so that such a start waits for the rest of it
+/// instead of beginning again.
 #[derive(Default)]
-pub struct PrefetchSlot(Option<(String, Vec<u8>, f64)>);
+pub struct PrefetchSlot(Prefetch);
+
+#[derive(Default)]
+enum Prefetch {
+    #[default]
+    Empty,
+    Loading(String, Arc<Handoff>),
+    Ready(String, TrackBytes),
+}
+
+/// A whole track and the length its download reported.
+pub(crate) type TrackBytes = (Vec<u8>, f64);
+
+/// What [`PrefetchSlot::claim_for`] found.
+pub(crate) enum Claim {
+    Ready(TrackBytes),
+    /// The bytes arrive here when the running prefetch has them. An error means
+    /// that it ended without: the caller has to fetch the track itself.
+    Loading(oneshot::Receiver<TrackBytes>),
+}
+
+/// Where a running prefetch learns that a playback start waits for its bytes.
+///
+/// Shared by the prefetch and the slot. Whichever lets go last drops the waiting
+/// sender with it, so a claim on a prefetch that has ended fails at once.
+#[derive(Default)]
+pub(crate) struct Handoff(Mutex<Option<oneshot::Sender<TrackBytes>>>);
+
+impl Handoff {
+    /// Whether somebody is waiting, which keeps a prefetch running that is no
+    /// longer needed for a crossfade.
+    pub(crate) fn wanted(&self) -> bool {
+        self.0
+            .lock_safe()
+            .as_ref()
+            .is_some_and(|tx| !tx.is_closed())
+    }
+
+    /// Give the bytes to whoever waits for them, or back when nobody does.
+    pub(crate) fn deliver(&self, track: TrackBytes) -> Option<TrackBytes> {
+        match self.0.lock_safe().take() {
+            Some(tx) => tx.send(track).err(),
+            None => Some(track),
+        }
+    }
+}
 
 impl PrefetchSlot {
+    /// List a download of `track_id` that is starting now.
+    pub(crate) fn loading(&mut self, track_id: &str, handoff: &Arc<Handoff>) {
+        self.0 = Prefetch::Loading(track_id.to_owned(), Arc::clone(handoff));
+    }
+
     /// Keep `data` for the next start of `track_id`, replacing whatever was
     /// kept before.
     pub(crate) fn keep(&mut self, track_id: &str, data: Vec<u8>, duration: f64) {
-        self.0 = Some((track_id.to_owned(), data, duration));
+        self.0 = Prefetch::Ready(track_id.to_owned(), (data, duration));
     }
 
-    /// The bytes and length kept for `track_id`, if that is the track that was
-    /// kept. The slot is emptied either way: a start of some *other* track
+    /// The bytes and length of `track_id`, kept or on their way, if that is the
+    /// track the slot has. The slot is emptied either way: a start of some *other* track
     /// means the kept one is not what plays next, and holding a whole track in
     /// memory for a "next" that is no longer coming is the one thing this must
     /// not do.
-    pub(crate) fn take_for(&mut self, track_id: &str) -> Option<(Vec<u8>, f64)> {
-        let (kept_id, data, duration) = self.0.take()?;
-        (kept_id == track_id).then_some((data, duration))
+    pub(crate) fn claim_for(&mut self, track_id: &str) -> Option<Claim> {
+        match std::mem::take(&mut self.0) {
+            Prefetch::Ready(id, track) if id == track_id => Some(Claim::Ready(track)),
+            Prefetch::Loading(id, handoff) if id == track_id => {
+                let (tx, rx) = oneshot::channel();
+                *handoff.0.lock_safe() = Some(tx);
+                Some(Claim::Loading(rx))
+            }
+            _ => None,
+        }
+    }
+
+    /// [`claim_for`](Self::claim_for) for a caller that cannot wait: only bytes
+    /// that are already here.
+    pub(crate) fn take_for(&mut self, track_id: &str) -> Option<TrackBytes> {
+        match self.claim_for(track_id)? {
+            Claim::Ready(track) => Some(track),
+            Claim::Loading(_) => None,
+        }
     }
 
     /// Drop whatever is kept (playback stopped: nothing is "next").
     pub(crate) fn clear(&mut self) {
-        self.0 = None;
+        self.0 = Prefetch::Empty;
     }
 }
 
@@ -151,10 +231,13 @@ pub struct PlayerShared {
     /// after credit enrichment). Comparing against this makes the repeats free
     /// instead of a fresh write burst.
     pub last_session: Mutex<Option<QueueSnapshot>>,
-    /// The next track's bytes, when a crossfade prefetch finished but could not
-    /// be used; see [`PrefetchSlot`]. Never locked while `core` is wanted
+    /// The next track's bytes, from the end of its crossfade prefetch until it
+    /// starts; see [`PrefetchSlot`]. Never locked while `core` is wanted
     /// afterwards: it is taken on its own, or as the last thing under `core`.
     pub prefetched: Mutex<PrefetchSlot>,
+    /// Signalled by every position tick that applied, which means that something
+    /// is playing. A crossfade that waits through a pause sleeps on this.
+    pub ticked: Notify,
 }
 
 pub fn snapshot(core: &PlayerCore) -> QueueSnapshot {

@@ -81,6 +81,38 @@ fn uncovered_characters_draw_a_placeholder_and_measure_consistently() {
     assert!((f.line_width(text, &style) - shaped.size.w).abs() < 0.01);
 }
 
+/// Formatting characters are not missing text. "❤️" is a heart plus an invisible
+/// variation selector, which used to draw a stray placeholder box; whitespace the
+/// face lacks used to become a box as well instead of a gap.
+#[test]
+fn invisible_characters_draw_no_placeholder_and_take_no_space() {
+    let mut f = fonts();
+    let mut spaced = regular();
+    spaced.letter_spacing = 1.5;
+    for style in [regular(), spaced] {
+        for (text, plain) in [
+            ("\u{2764}\u{FE0F}", "\u{2764}"),
+            ("a\u{200D}b", "ab"),
+            ("\u{200E}ab\u{202C}\u{2069}", "ab"),
+            ("a\u{00AD}b", "ab"),
+        ] {
+            let got = f.layout(text, &style);
+            let want = f.layout(plain, &style);
+            assert_eq!(got.glyphs.len(), want.glyphs.len(), "{text:?}");
+            assert!((got.size.w - want.size.w).abs() < 0.01, "{text:?}");
+            assert!(
+                (f.line_width(text, &style) - want.size.w).abs() < 0.01,
+                "{text:?} must measure as it is drawn"
+            );
+        }
+        for text in ["a\tb", "a\u{3000}b"] {
+            let got = f.layout(text, &style);
+            assert_eq!(got.glyphs.len(), 2, "a gap, not a box: {text:?}");
+            assert!((got.size.w - f.line_width("a b", &style)).abs() < 0.01);
+        }
+    }
+}
+
 /// Fill the atlas completely at its maximum size (no glyph can be added).
 fn fill_atlas_at_max_size(f: &mut Fonts) {
     while f.atlas.grow() {}

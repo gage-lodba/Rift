@@ -23,6 +23,25 @@ mod embedded;
 #[cfg(test)]
 mod tests;
 
+/// Characters that shape or order the text around them and are never drawn
+/// themselves: controls, joiners, direction marks, variation selectors and tags
+/// (the parts of Unicode's `Default_Ignorable_Code_Point` that turn up in
+/// titles). Whitespace is not included; it keeps its width.
+fn is_default_ignorable(ch: char) -> bool {
+    (ch.is_control() && !ch.is_whitespace())
+        || matches!(ch,
+            '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E0FFF}')
+}
+
 pub use atlas::{GlyphAtlas, IRect, INITIAL_SIZE as ATLAS_INITIAL_SIZE};
 
 use std::borrow::Cow;
@@ -525,16 +544,27 @@ impl Fonts {
             .filter(|m| m.w > 0.0 && m.h > 0.0)
     }
 
-    /// Advance width of one character in logical px. A character the face does
-    /// not cover advances like the `.notdef` box that is drawn for it (see
-    /// [`Self::missing_glyph`]), or like a space when the face has no visible
-    /// `.notdef`, so text never collapses.
+    /// Whether `ch` takes no space and draws nothing: a formatting character the
+    /// face has no glyph for. It is part of how its neighbours are written ("❤️"
+    /// is a heart plus a variation selector), not text that went missing, so it
+    /// must not get the `.notdef` box.
+    fn is_invisible(&self, face: u8, ch: char) -> bool {
+        is_default_ignorable(ch) && self.glyph_index(face, ch) == 0
+    }
+
+    /// Advance width of one character in logical px. Whitespace the face does not
+    /// cover (a tab, an ideographic space) advances like a space. Any other
+    /// character the face does not cover advances like the `.notdef` box that is
+    /// drawn for it (see [`Self::missing_glyph`]), or like a space when the face
+    /// has no visible `.notdef`, so text never collapses.
     fn char_advance(&mut self, face: u8, ch: char, px: u32) -> f32 {
         let fallback = px as f32 * 0.25;
         let glyph = self.glyph_index(face, ch);
         let advance = if glyph == 0 {
-            if let Some(tofu) = self.missing_glyph(face, px) {
-                return tofu.advance / self.scale;
+            if !ch.is_whitespace() {
+                if let Some(tofu) = self.missing_glyph(face, px) {
+                    return tofu.advance / self.scale;
+                }
             }
             let space = self.glyph_index(face, ' ');
             if space == 0 {
@@ -573,16 +603,20 @@ impl Fonts {
         }
     }
 
-    /// Advance width of one character in logical px (without letter spacing).
+    /// Advance width of one character in logical px (without letter spacing), or
+    /// `None` for an invisible one, which takes no space and no letter spacing.
     ///
     /// This is the single-character metric [`Fonts::line_width`] accumulates.
     /// It is exposed so callers that need the width of many *prefixes* of a
     /// string (the text input's caret hit-testing) can accumulate them in one
     /// pass instead of re-measuring every prefix, which was quadratic.
-    pub fn advance(&mut self, ch: char, style: &TextStyle) -> f32 {
+    pub fn advance(&mut self, ch: char, style: &TextStyle) -> Option<f32> {
         let face = self.face_for(style);
+        if self.is_invisible(face, ch) {
+            return None;
+        }
         let px = self.physical_px(style);
-        self.char_advance(face, ch, px)
+        Some(self.char_advance(face, ch, px))
     }
 
     /// The logical line pitch this style lays out with.
@@ -612,7 +646,7 @@ impl Fonts {
         let mut w = 0.0;
         let mut n = 0usize;
         for ch in text.chars() {
-            if ch == '\n' || ch == '\r' {
+            if ch == '\n' || ch == '\r' || self.is_invisible(face, ch) {
                 continue;
             }
             w += self.char_advance(face, ch, px) + spacing;
@@ -714,7 +748,7 @@ impl Fonts {
             let y0 = line_idx as f32 * line_height;
             let mut pen = 0.0f32;
             for ch in line.chars() {
-                if ch == '\n' || ch == '\r' {
+                if ch == '\n' || ch == '\r' || self.is_invisible(face, ch) {
                     continue;
                 }
                 let glyph = self.glyph_index(face, ch);
@@ -722,7 +756,8 @@ impl Fonts {
                 // a track title) is drawn as the face's `.notdef` box rather
                 // than skipped: an invisible gap made such titles look blank,
                 // with nothing to show that text was there at all.
-                if glyph == 0 && self.missing_glyph(face, px).is_none() {
+                // Uncovered whitespace stays a gap.
+                if glyph == 0 && (ch.is_whitespace() || self.missing_glyph(face, px).is_none()) {
                     pen += self.char_advance(face, ch, px) + spacing;
                     continue;
                 }
@@ -903,7 +938,11 @@ impl Fonts {
                         let Some(c) = text[iter..].chars().next() else {
                             break;
                         };
-                        let cw = self.char_advance(face, c, px) + spacing;
+                        let cw = if self.is_invisible(face, c) {
+                            0.0
+                        } else {
+                            self.char_advance(face, c, px) + spacing
+                        };
                         if best_w > 0.0 && best_w + cw > max_width {
                             out.push(best_start..iter);
                             best_start = iter;

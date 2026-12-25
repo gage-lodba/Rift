@@ -37,12 +37,15 @@ impl BackendHandle {
         for id in &ids {
             self.inner.downloads.remove(id);
         }
-        emit_downloads(&self.inner, &self.inner.downloads.state());
+        emit_downloads(&self.inner);
     }
 }
 
-fn emit_downloads(backend: &BackendInner, state: &DownloadState) {
-    backend.emit(BackendEvent::Downloads(state.clone()));
+/// Send the current download state to the UI.
+fn emit_downloads(backend: &BackendInner) {
+    backend
+        .downloads
+        .publish(|state| backend.emit(BackendEvent::Downloads(state)));
 }
 
 /// Minimum gap between the progress updates the download worker emits for one
@@ -346,21 +349,41 @@ fn pin_retry_delay(pass: u32) -> std::time::Duration {
     }
 }
 
-/// Whether every track of `p` is downloaded (and it has at least one) — the
-/// "kept fully offline" rule shared by the auto-download on add
-/// ([`BackendHandle::add_to_playlist`]) and the batch-aware retry logic below.
+/// Whether `p` is being kept fully offline: every track is on disk or already
+/// on its way there, and at least one is on disk. This is the rule behind the
+/// auto-download on add ([`BackendHandle::add_to_playlist`]).
+///
+/// A track still downloading counts, because two songs added in quick
+/// succession are the ordinary case: the first is a row of the playlist at once
+/// but not a file yet, and judging it "not downloaded" silently left the second
+/// song — and every later one — out of the offline copy.
+///
+/// `is_downloading` is asked first: a transfer that finishes between the two
+/// questions is then still seen by one of them.
 pub(crate) fn playlist_fully_downloaded(
     p: &Playlist,
     is_downloaded: impl Fn(&str) -> bool,
+    is_downloading: impl Fn(&str) -> bool,
 ) -> bool {
-    !p.tracks.is_empty() && p.tracks.iter().all(|t| is_downloaded(&t.id))
+    let mut established = false;
+    for t in &p.tracks {
+        if is_downloading(&t.id) {
+            continue;
+        }
+        if !is_downloaded(&t.id) {
+            return false;
+        }
+        established = true;
+    }
+    established
 }
 
 /// Whether `id`'s playlist is being *kept* fully offline — i.e. it had an
 /// established offline copy that the current download `batch` is only topping
 /// up. A playlist qualifies when it contains `id` and every one of its tracks
-/// that is NOT part of `batch` is already downloaded on disk, with at least one
-/// such established track.
+/// that is NOT part of `batch` is already downloaded on disk — or being fetched
+/// by another batch, such as a second song added a moment later — with at least
+/// one track established on disk.
 ///
 /// The out-of-batch requirement is what stops a fresh bulk download of a
 /// never-downloaded playlist from retrying forever: there every track is in
@@ -379,6 +402,7 @@ fn kept_offline(backend: &BackendInner, id: &str, batch: &HashSet<String>) -> bo
     playlist_kept_offline(
         &lib.data.playlists,
         |tid| backend.downloads.is_downloaded(tid),
+        |tid| backend.downloads.is_downloading(tid),
         id,
         |tid| batch.contains(tid),
     )
@@ -406,11 +430,12 @@ const OFFLINE_NOTICE: &str =
 
 /// Pure core of [`kept_offline`], split out so the "established offline" rule is
 /// testable without a running app. Returns true when some playlist contains
-/// `id` and every one of its tracks that is not `in_batch` is downloaded, with
-/// at least one such established track.
+/// `id` and every one of its tracks that is not `in_batch` is downloaded or
+/// downloading, with at least one of them established on disk.
 fn playlist_kept_offline(
     playlists: &[Playlist],
     is_downloaded: impl Fn(&str) -> bool,
+    is_downloading: impl Fn(&str) -> bool,
     id: &str,
     in_batch: impl Fn(&str) -> bool,
 ) -> bool {
@@ -420,7 +445,7 @@ fn playlist_kept_offline(
         }
         let mut established = false;
         for t in &p.tracks {
-            if in_batch(&t.id) {
+            if in_batch(&t.id) || is_downloading(&t.id) {
                 continue;
             }
             if !is_downloaded(&t.id) {
@@ -474,7 +499,7 @@ fn partition_and_release(
     downloads: &Downloads,
     failed: Vec<FailedAttempt>,
     is_kept_offline: impl Fn(&str) -> bool,
-    announce: impl FnOnce(&DownloadState),
+    announce: impl FnOnce(DownloadState),
 ) -> (Vec<Track>, Vec<String>) {
     let (retry, dropped) = partition_retryable(failed, is_kept_offline);
     for (id, token) in &dropped {
@@ -484,7 +509,7 @@ fn partition_and_release(
         downloads.mark_failed_attempt(id, *token);
     }
     if !dropped.is_empty() {
-        announce(&downloads.state());
+        downloads.publish(announce);
     }
     (retry, dropped.into_iter().map(|(id, _)| id).collect())
 }
@@ -530,7 +555,7 @@ fn start_downloads_pass(backend: &Arc<BackendInner>, tracks: Vec<Track>, pass: u
     if pending.is_empty() {
         return;
     }
-    emit_downloads(backend, &downloads.state());
+    emit_downloads(backend);
 
     let runtime = backend.runtime.clone();
     let task_backend = Arc::clone(backend);
@@ -593,13 +618,13 @@ fn start_downloads_pass(backend: &Arc<BackendInner>, tracks: Vec<Track>, pass: u
                         for (track, token) in &failed {
                             downloads.mark_failed_attempt(&track.id, *token);
                         }
-                        emit_downloads(&backend, &downloads.state());
+                        emit_downloads(&backend);
                         backend.emit(BackendEvent::Error(OFFLINE_NOTICE.to_string()));
                         return;
                     }
                 }
             }
-            emit_downloads(&backend, &downloads.state());
+            emit_downloads(&backend);
         }
 
         // One notice per pass, not per failed track. A single failure keeps its
@@ -628,7 +653,7 @@ fn start_downloads_pass(backend: &Arc<BackendInner>, tracks: Vec<Track>, pass: u
             for (t, token) in &failed {
                 downloads.mark_failed_attempt(&t.id, *token);
             }
-            emit_downloads(&backend, &downloads.state());
+            emit_downloads(&backend);
             let titles = failed
                 .iter()
                 .map(|(t, _)| format!("\u{201c}{}\u{201d}", t.title))
@@ -660,7 +685,7 @@ fn start_downloads_pass(backend: &Arc<BackendInner>, tracks: Vec<Track>, pass: u
             for (t, token) in &failed {
                 downloads.mark_failed_attempt(&t.id, *token);
             }
-            emit_downloads(&backend, &downloads.state());
+            emit_downloads(&backend);
             backend.emit(BackendEvent::Error(OFFLINE_NOTICE.to_string()));
             return;
         }
@@ -674,7 +699,7 @@ fn start_downloads_pass(backend: &Arc<BackendInner>, tracks: Vec<Track>, pass: u
             &downloads,
             failed,
             |t| kept_offline(&backend, t, &batch),
-            |state| emit_downloads(&backend, state),
+            |state| backend.emit(BackendEvent::Downloads(state)),
         );
         if !dropped.is_empty() {
             info!(
@@ -692,8 +717,9 @@ fn start_downloads_pass(backend: &Arc<BackendInner>, tracks: Vec<Track>, pass: u
 #[cfg(test)]
 mod tests {
     use super::{
-        partition_and_release, partition_retryable, playlist_kept_offline, progress_emit_due,
-        publish_part, DownloadOutcome, OneOffFailures, PROGRESS_EMIT_INTERVAL,
+        partition_and_release, partition_retryable, playlist_fully_downloaded,
+        playlist_kept_offline, progress_emit_due, publish_part, DownloadOutcome, OneOffFailures,
+        PROGRESS_EMIT_INTERVAL,
     };
     use crate::downloads::Downloads;
     use crate::util::{until_abandoned, ABANDON_POLL};
@@ -1109,6 +1135,11 @@ mod tests {
         );
     }
 
+    /// No other batch has anything in flight.
+    fn none_downloading(_: &str) -> bool {
+        false
+    }
+
     #[test]
     fn fresh_full_download_that_fully_fails_is_not_kept_offline() {
         // A never-downloaded playlist the user just clicked Download on: the
@@ -1118,7 +1149,13 @@ mod tests {
         let downloaded = |_: &str| false;
         let batch: std::collections::HashSet<&str> = ["a", "b", "c"].into_iter().collect();
         let in_batch = |t: &str| batch.contains(t);
-        assert!(!playlist_kept_offline(&pls, downloaded, "a", in_batch));
+        assert!(!playlist_kept_offline(
+            &pls,
+            downloaded,
+            none_downloading,
+            "a",
+            in_batch
+        ));
     }
 
     #[test]
@@ -1128,7 +1165,13 @@ mod tests {
         let pls = vec![playlist(&["a", "b", "c"])];
         let downloaded = |t: &str| t == "a" || t == "b";
         let in_batch = |t: &str| t == "c";
-        assert!(playlist_kept_offline(&pls, downloaded, "c", in_batch));
+        assert!(playlist_kept_offline(
+            &pls,
+            downloaded,
+            none_downloading,
+            "c",
+            in_batch
+        ));
     }
 
     #[test]
@@ -1138,7 +1181,47 @@ mod tests {
         let pls = vec![playlist(&["a", "b", "c"])];
         let downloaded = |t: &str| t == "a";
         let in_batch = |t: &str| t == "c";
-        assert!(!playlist_kept_offline(&pls, downloaded, "c", in_batch));
+        assert!(!playlist_kept_offline(
+            &pls,
+            downloaded,
+            none_downloading,
+            "c",
+            in_batch
+        ));
+    }
+
+    /// The reported bug: a second song added while the first was still
+    /// downloading was never fetched, and neither was any later one.
+    #[test]
+    fn a_song_still_downloading_does_not_end_the_offline_copy() {
+        let p = playlist(&["a", "b", "new"]);
+        let on_disk = |t: &str| t == "a" || t == "b";
+        assert!(
+            playlist_fully_downloaded(&p, on_disk, |t| t == "new"),
+            "the first added song is on its way"
+        );
+        assert!(
+            !playlist_fully_downloaded(&p, on_disk, none_downloading),
+            "a song nobody is fetching means the playlist is not kept offline"
+        );
+        // A first download that has not produced a single file yet, and an empty
+        // playlist, are not an offline copy to keep up.
+        assert!(!playlist_fully_downloaded(&p, |_| false, |_| true));
+        assert!(!playlist_fully_downloaded(
+            &playlist(&[]),
+            |_| true,
+            |_| false
+        ));
+
+        // The retry rule agrees: "new" failing while "b" is fetched by another
+        // batch is still worth retrying.
+        assert!(playlist_kept_offline(
+            &[p],
+            |t| t == "a",
+            |t| t == "b",
+            "new",
+            |t| t == "new"
+        ));
     }
 
     #[test]
@@ -1146,7 +1229,13 @@ mod tests {
         let pls = vec![playlist(&["a", "b"])];
         let downloaded = |_: &str| true;
         let in_batch = |t: &str| t == "z";
-        assert!(!playlist_kept_offline(&pls, downloaded, "z", in_batch));
+        assert!(!playlist_kept_offline(
+            &pls,
+            downloaded,
+            none_downloading,
+            "z",
+            in_batch
+        ));
     }
 
     /// The regression guard for the dropped half of the split: the ids that did

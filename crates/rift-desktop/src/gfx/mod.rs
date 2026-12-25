@@ -225,12 +225,25 @@ pub struct Renderer {
     stats: FrameStats,
 }
 
+/// What [`Renderer::frame`] did with a frame it did not fail on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum FrameOutcome {
+    /// The frame was handed to the display, which paces the caller's loop.
+    Presented,
+    /// Nothing was presented (minimised window, a swapchain that no longer fits
+    /// the window), so nothing paced the caller either: it has to wait by itself
+    /// or it spins a whole CPU core.
+    Skipped,
+}
+
 enum Target {
     Window {
         window: Arc<Window>,
-        /// Kept alive so the surface outlives the swapchain images; never read.
-        _surface: Arc<Surface>,
-        swapchain: Arc<Swapchain>,
+        surface: Arc<Surface>,
+        /// `None` from the moment the surface is reported lost until a rebuild
+        /// succeeds; see [`Renderer::discard_lost_surface`].
+        swapchain: Option<Arc<Swapchain>>,
         framebuffers: Vec<Arc<Framebuffer>>,
         /// Whether `swapchain` may already be retired by a `recreate` attempt.
         swapchain_retirement: SwapchainRetirement,
@@ -284,6 +297,11 @@ impl SwapchainRetirement {
             self.may_be_retired = true;
             SwapchainRebuild::Recreate
         }
+    }
+
+    /// The stored swapchain was dropped, so there is nothing to recreate from.
+    fn discard(&mut self) {
+        self.may_be_retired = true;
     }
 
     /// A replacement swapchain is now stored in [`Target::Window`]. It has not
@@ -358,8 +376,8 @@ impl Renderer {
             ctx,
             target: Target::Window {
                 window,
-                _surface: surface,
-                swapchain,
+                surface,
+                swapchain: Some(swapchain),
                 framebuffers,
                 swapchain_retirement: SwapchainRetirement::default(),
             },
@@ -485,10 +503,12 @@ impl Renderer {
     /// # Errors
     ///
     /// Returns an error if a texture upload, command-buffer recording or
-    /// submission fails. Transient swapchain conditions (resize/`OutOfDate`)
-    /// are not errors: the swapchain is recreated and the frame retried
-    /// implicitly on the next call.
-    pub fn frame(&mut self, paint: &PaintList) -> Result<()> {
+    /// submission fails, or when the swapchain cannot be rebuilt or its surface
+    /// was lost (both are tried again on the next call). An out-of-date
+    /// swapchain (resize) is not an error: the frame is
+    /// [`Skipped`](FrameOutcome::Skipped) and the swapchain recreated on the next
+    /// call.
+    pub fn frame(&mut self, paint: &PaintList) -> Result<FrameOutcome> {
         match self.target {
             Target::Window { .. } => self.frame_window(paint),
             Target::Offscreen { .. } => {
@@ -496,7 +516,7 @@ impl Renderer {
                 // renderer render one frame into the offscreen image (used by
                 // tests) and discard the pixels.
                 let _ = self.render_offscreen(paint)?;
-                Ok(())
+                Ok(FrameOutcome::Presented)
             }
         }
     }
@@ -548,13 +568,13 @@ impl Renderer {
 
     // -- windowed frame ----------------------------------------------------
 
-    fn frame_window(&mut self, paint: &PaintList) -> Result<()> {
+    fn frame_window(&mut self, paint: &PaintList) -> Result<FrameOutcome> {
         let frame_started = std::time::Instant::now();
         // Clone the window handle so the texture sync below can borrow the
         // renderer mutably (the `Target` match would otherwise hold `&self`).
         let window = match &self.target {
             Target::Window { window, .. } => Arc::clone(window),
-            Target::Offscreen { .. } => return Ok(()),
+            Target::Offscreen { .. } => return Ok(FrameOutcome::Skipped),
         };
 
         // Apply the paint list's texture create/update/drop queue *before* any
@@ -581,7 +601,7 @@ impl Renderer {
         let size = window.inner_size();
         if size.width == 0 || size.height == 0 {
             // Minimised: nothing to draw, and a zero-sized swapchain is invalid.
-            return Ok(());
+            return Ok(FrameOutcome::Skipped);
         }
         // Follow DPI changes (window dragged to a monitor with different
         // scaling) without needing the caller to notify us.
@@ -608,12 +628,14 @@ impl Renderer {
                 // only fail validation and freeze the window. Instead,
                 // `recreate_window_swapchain` falls back to `Swapchain::new`
                 // and records the retirement, so every later frame creates a
-                // fresh swapchain until one is committed.
-                tracing::warn!(
-                    "swapchain rebuild failed (will retry with a fresh swapchain): {error:#}"
-                );
+                // fresh swapchain until one is committed. Reported as an error
+                // so that `main` waits between attempts and limits the logging:
+                // it can go on for as long as the display is gone.
                 self.recreate_swapchain = true;
-                return Ok(());
+                if is_surface_lost(&error) {
+                    self.discard_lost_surface();
+                }
+                return Err(error.context("rebuilding the swapchain (will retry)"));
             }
         }
 
@@ -628,30 +650,30 @@ impl Renderer {
 
         let Target::Window {
             window,
-            swapchain,
+            swapchain: Some(swapchain),
             framebuffers,
             ..
         } = &self.target
         else {
-            return Ok(());
+            return Ok(FrameOutcome::Skipped);
         };
 
         let acquire_started = std::time::Instant::now();
         let (image_index, suboptimal, acquire_future) =
             match acquire_next_image(swapchain.clone(), None).map_err(Validated::unwrap) {
                 Ok(result) => result,
-                // Both mean the swapchain no longer matches the surface: drop the
-                // frame and rebuild the swapchain on the next one. (A surface can
-                // be lost when a monitor/window changes in a way the driver
-                // reports rather than as OutOfDate.)
+                // The swapchain no longer matches the surface: drop the frame
+                // and rebuild the swapchain on the next one.
                 Err(VulkanError::OutOfDate) => {
                     self.recreate_swapchain = true;
-                    return Ok(());
+                    return Ok(FrameOutcome::Skipped);
                 }
-                Err(VulkanError::SurfaceLost) => {
-                    tracing::warn!("swapchain surface lost; recreating it");
-                    self.recreate_swapchain = true;
-                    return Ok(());
+                // The surface itself is gone (a monitor or display driver change
+                // can do this): both are rebuilt on the next frame.
+                Err(error @ VulkanError::SurfaceLost) => {
+                    self.discard_lost_surface();
+                    return Err(anyhow::Error::new(error)
+                        .context("acquiring a swapchain image (the surface will be recreated)"));
                 }
                 // Not recoverable without recreating the device; report it instead
                 // of pretending the next frame will work.
@@ -717,11 +739,12 @@ impl Renderer {
                 tracing::debug!("present returned OutOfDate; recreating the swapchain");
                 self.previous_frame_end = None;
                 self.recreate_swapchain = true;
+                return Ok(FrameOutcome::Skipped);
             }
-            Err(VulkanError::SurfaceLost) => {
-                tracing::warn!("present returned SurfaceLost; recreating the swapchain");
-                self.previous_frame_end = None;
-                self.recreate_swapchain = true;
+            Err(error @ VulkanError::SurfaceLost) => {
+                self.discard_lost_surface();
+                return Err(anyhow::Error::new(error)
+                    .context("presenting a frame (the surface will be recreated)"));
             }
             Err(VulkanError::DeviceLost) => {
                 return Err(anyhow::Error::new(DeviceLost)
@@ -751,10 +774,34 @@ impl Renderer {
             dropped_total,
             updated_total,
         });
-        Ok(())
+        Ok(FrameOutcome::Presented)
     }
 
-    /// Rebuild the window swapchain at the current window size.
+    /// Let go of everything made from a surface the driver reported lost.
+    ///
+    /// No swapchain can be created on a lost surface, so rebuilding only the
+    /// swapchain failed on every frame and the window stayed frozen. The next
+    /// rebuild makes a new surface for the window, and a window accepts a new
+    /// swapchain only once the old one is gone: hence the wait for the last
+    /// frame, and dropping the framebuffers, which keep its images alive.
+    fn discard_lost_surface(&mut self) {
+        self.wait_idle();
+        if let Target::Window {
+            swapchain,
+            framebuffers,
+            swapchain_retirement,
+            ..
+        } = &mut self.target
+        {
+            framebuffers.clear();
+            *swapchain = None;
+            swapchain_retirement.discard();
+        }
+        self.recreate_swapchain = true;
+    }
+
+    /// Rebuild the window swapchain at the current window size, on a new surface
+    /// when the old one was lost.
     ///
     /// The stored swapchain is handed to [`Swapchain::recreate`] at most once.
     /// Vulkano retires it even when `vkCreateSwapchainKHR` fails, so any failure
@@ -767,7 +814,7 @@ impl Renderer {
     fn recreate_window_swapchain(&mut self) -> Result<()> {
         let Target::Window {
             window,
-            _surface: surface,
+            surface,
             swapchain,
             framebuffers,
             swapchain_retirement,
@@ -778,6 +825,11 @@ impl Renderer {
         let size = window.inner_size();
         if size.width == 0 || size.height == 0 {
             return Ok(());
+        }
+        if swapchain.is_none() {
+            *surface = Surface::from_window(self.ctx.instance.clone(), window.clone())
+                .context("recreating the lost Vulkan surface")?;
+            tracing::info!("recreated the lost window surface");
         }
         // Re-query the capabilities: moving between monitors (or the compositor
         // itself) can change the fixed/current extent and the min/max bounds, and
@@ -792,6 +844,9 @@ impl Renderer {
         let rebuilt = rebuild_window_swapchain(
             swapchain_retirement,
             || {
+                let swapchain = swapchain
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("there is no swapchain to recreate"))?;
                 swapchain
                     .recreate(SwapchainCreateInfo {
                         image_extent: extent,
@@ -854,7 +909,7 @@ impl Renderer {
             }
         };
 
-        *swapchain = new_swapchain;
+        *swapchain = Some(new_swapchain);
         *framebuffers = new_framebuffers;
         self.width = new_extent[0];
         self.height = new_extent[1];
@@ -1211,6 +1266,20 @@ pub fn is_device_lost(error: &anyhow::Error) -> bool {
                 cause.downcast_ref::<Validated<VulkanError>>(),
                 Some(Validated::Error(VulkanError::DeviceLost))
             )
+    })
+}
+
+/// Whether `error` means the window's surface was lost: unlike a lost device,
+/// that is repaired by making a new surface for the same window.
+fn is_surface_lost(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<VulkanError>(),
+            Some(VulkanError::SurfaceLost)
+        ) || matches!(
+            cause.downcast_ref::<Validated<VulkanError>>(),
+            Some(Validated::Error(VulkanError::SurfaceLost))
+        )
     })
 }
 

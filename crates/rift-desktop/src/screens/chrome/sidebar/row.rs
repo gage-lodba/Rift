@@ -168,8 +168,14 @@ pub(super) fn side_row(
     };
     let row_sense = if !behavior.interactive {
         // Settling rows still paint their hover/kebab state, they just cannot
-        // be clicked (or focused) until the reorder animation finishes.
-        Sense::HOVER
+        // be clicked (or newly focused) until the reorder animation finishes.
+        // The row that already has the focus keeps it: dropping it ended
+        // keyboard reordering after a single Alt+Up/Down.
+        if focused {
+            Sense::FOCUS
+        } else {
+            Sense::HOVER
+        }
     } else if behavior.draggable {
         Sense::DRAG
     } else {

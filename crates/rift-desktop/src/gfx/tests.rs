@@ -945,6 +945,36 @@ fn failed_swapchain_rebuild_recovers_with_a_fresh_swapchain() {
     retirement.commit();
 }
 
+/// A lost surface takes its swapchain with it: the rebuild must go straight to a
+/// fresh swapchain, and the loss must be recognised under the rebuild's context.
+#[test]
+fn a_lost_surface_is_rebuilt_from_scratch() {
+    use super::{is_surface_lost, rebuild_window_swapchain, RebuiltSwapchain, SwapchainRetirement};
+    use anyhow::Context as _;
+    use vulkano::{Validated, VulkanError};
+
+    let mut retirement = SwapchainRetirement::default();
+    retirement.discard();
+    let rebuilt = rebuild_window_swapchain(
+        &mut retirement,
+        || -> anyhow::Result<()> { panic!("there is no swapchain left to recreate") },
+        || Ok("fresh"),
+    )
+    .expect("a fresh swapchain");
+    assert!(matches!(rebuilt, RebuiltSwapchain::Fresh("fresh")));
+
+    let lost: Result<(), Validated<VulkanError>> = Err(Validated::Error(VulkanError::SurfaceLost));
+    let lost = lost
+        .context("creating the swapchain")
+        .context("creating a fresh swapchain for the window")
+        .unwrap_err();
+    assert!(is_surface_lost(&lost));
+    assert!(!super::is_device_lost(&lost), "the app must not exit");
+    assert!(!is_surface_lost(&anyhow::Error::new(
+        VulkanError::OutOfDate
+    )));
+}
+
 /// resizing a headless renderer must reallocate the offscreen image, not just
 /// update the bookkeeping size: before the fix the readback buffer used the new
 /// dimensions while the render target was still the old one.

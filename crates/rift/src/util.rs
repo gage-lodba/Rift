@@ -1071,13 +1071,15 @@ fn run_durable_write_catching(
 /// The bytes are flushed to the storage device before the rename, so when the
 /// filesystem supports it the *contents* of the published file are durable, not
 /// merely visible in the page cache; a crash can then lose the rename itself,
-/// leaving the previous complete version — never a mix of old and new. A flush
-/// failure is logged and the rename still happens (a filesystem that cannot
-/// flush should not turn every save into a lost write), and the cost is paid on
-/// the writer thread: no command or UI thread calls this directly.
+/// leaving the previous complete version — never a mix of old and new. A failed
+/// flush fails the write and keeps the previous file, because on filesystems that
+/// allocate late (NFS, btrfs, quotas) it is the first report that the new bytes
+/// were not stored. Only a filesystem that has no flush at all is let through
+/// ([`flush_is_unsupported`]). The cost is paid on the writer thread: no command
+/// or UI thread calls this directly.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = temp_path_for(path)?;
-    let written = write_and_publish(&tmp, path, bytes);
+    let written = write_and_publish(&tmp, path, bytes, std::fs::File::sync_all);
     if written.is_err() {
         // Neither a failed write nor a failed rename should leave scratch next
         // to the user's data — it would accumulate for every failed save.
@@ -1090,8 +1092,14 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 ///
 /// Split out so the ordering (flush before publish, close before rename on
 /// Windows) reads as the sequence it is, instead of a chained expression whose
-/// evaluation order a future edit could rearrange.
-fn write_and_publish(tmp: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// evaluation order a future edit could rearrange. `flush` is `File::sync_all`;
+/// it is a parameter because a full disk cannot be produced in a test.
+fn write_and_publish(
+    tmp: &Path,
+    path: &Path,
+    bytes: &[u8],
+    flush: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     use std::io::Write;
 
     {
@@ -1099,12 +1107,15 @@ fn write_and_publish(tmp: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<(
         file.write_all(bytes)?;
         // The file is closed before the rename below (`File` drops at the end
         // of this scope), which Windows requires before a file can be renamed.
-        if let Err(e) = file.sync_all() {
-            // Durability degrades, correctness does not: the complete bytes are
-            // still in the file, and the rename either publishes them or fails
-            // (in which case the caller keeps the old file). Log instead of
-            // failing the save, because a filesystem that cannot flush would
-            // otherwise lose every write.
+        if let Err(e) = flush(&file) {
+            // "Disk full", "over quota" and I/O errors can surface here rather
+            // than in `write_all`: the temp file may be short or zeroed, and
+            // publishing it would replace a good file with a damaged one.
+            if !flush_is_unsupported(&e) {
+                return Err(e);
+            }
+            // Durability degrades, correctness does not: nothing was reported
+            // lost, and failing here would lose every save on that filesystem.
             warn!(
                 "could not flush {} to disk before publishing it: {e}",
                 tmp.display()
@@ -1123,6 +1134,26 @@ fn write_and_publish(tmp: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<(
         }
     }
     Ok(())
+}
+
+/// Whether a flush failed only because the filesystem does not offer one, as
+/// opposed to having tried and failed to store the data.
+fn flush_is_unsupported(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    // Some Windows redirectors and virtual drives answer `FlushFileBuffers` with
+    // ERROR_INVALID_FUNCTION or ERROR_NOT_SUPPORTED, which std does not map to
+    // `Unsupported` in every version.
+    let windows_unsupported = cfg!(windows) && matches!(error.raw_os_error(), Some(1 | 50));
+    // ENOTTY ("inappropriate ioctl for device"): macOS flushes through `fcntl`,
+    // and a filesystem that does not implement it (some network drives) may answer
+    // with this. std has no kind for it. 25 on Linux and macOS alike.
+    let unix_unsupported = cfg!(unix) && error.raw_os_error() == Some(25);
+    windows_unsupported
+        || unix_unsupported
+        || matches!(
+            error.kind(),
+            ErrorKind::Unsupported | ErrorKind::InvalidInput
+        )
 }
 
 /// The temp path [`atomic_write`] publishes from: a unique name *constructed in
@@ -1902,6 +1933,46 @@ mod tests {
         );
         // The rewrite replaces the target in place rather than, say, appending.
         assert_eq!(std::fs::read(&path).expect("read"), b"second");
+    }
+
+    /// A flush that reports lost data must not publish the new file over the
+    /// good one; a filesystem with no flush at all must still be able to save.
+    #[test]
+    fn a_failed_flush_keeps_the_previous_file() {
+        use std::io::{Error, ErrorKind};
+        let dir = TempDir::new("util-atomic-flush");
+        let path = dir.join("library.json");
+        let tmp = dir.join("scratch");
+        std::fs::write(&path, b"good").expect("seed");
+
+        for kind in [ErrorKind::StorageFull, ErrorKind::Other] {
+            let err = write_and_publish(&tmp, &path, b"damaged", |_| Err(Error::from(kind)))
+                .expect_err("the save must be reported as failed");
+            assert_eq!(err.kind(), kind);
+            assert_eq!(std::fs::read(&path).expect("read"), b"good");
+        }
+
+        for kind in [ErrorKind::Unsupported, ErrorKind::InvalidInput] {
+            write_and_publish(&tmp, &path, b"new", |_| Err(Error::from(kind)))
+                .expect("a filesystem without a flush still saves");
+            assert_eq!(std::fs::read(&path).expect("read"), b"new");
+        }
+
+        // The operating system's own codes, as std reports them.
+        #[cfg(unix)]
+        {
+            let (enotty, eio) = (25, 5);
+            write_and_publish(&tmp, &path, b"newer", |_| {
+                Err(Error::from_raw_os_error(enotty))
+            })
+            .expect("a drive that has no flush still saves");
+            assert_eq!(std::fs::read(&path).expect("read"), b"newer");
+            write_and_publish(&tmp, &path, b"damaged", |_| {
+                Err(Error::from_raw_os_error(eio))
+            })
+            .expect_err("a real I/O error does not");
+            assert_eq!(std::fs::read(&path).expect("read"), b"newer");
+        }
     }
 
     #[test]

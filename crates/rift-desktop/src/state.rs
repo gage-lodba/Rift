@@ -393,6 +393,54 @@ pub struct LikedCache {
     builds: u64,
 }
 
+/// Whether a collection with this source tag shows rows of the library itself
+/// (Liked, a playlist), whose every change goes through [`State::set_library`].
+/// Search results and artist and album pages are lists of their own.
+fn is_library_collection(source: Option<&str>) -> bool {
+    source.is_some_and(|s| s == "liked" || s.starts_with("playlist:"))
+}
+
+/// What an answer in [`CollectionCache`] was computed from.
+///
+/// The addresses and lengths notice a list that was replaced or resized without
+/// going through [`State::set_library`]/[`State::set_downloads`], like
+/// [`LikedKey`]. The hash tells apart rows that belong to no store, where a new
+/// list can sit at the address of the previous one; rows of the library need
+/// none (see [`is_library_collection`]), and hashing thousands of them on every
+/// frame is the cost this cache exists to avoid.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CollectionKey {
+    playlists: (usize, usize),
+    downloaded: usize,
+    downloading: usize,
+    tracks: LikedKey,
+    track_ids: Option<u64>,
+    source: Option<String>,
+}
+
+/// The last answers a collection header asked for:
+/// [`State::pinned_by_other_playlist`] and [`State::collection_totals`]. One of
+/// each is enough: one header is on screen at a time.
+#[derive(Clone, Debug, Default)]
+pub struct CollectionCache {
+    pinned: Option<(CollectionKey, bool)>,
+    totals: Option<(CollectionKey, CollectionTotals)>,
+    /// Number of times an answer was computed (test evidence only).
+    #[cfg(test)]
+    builds: u64,
+}
+
+/// What a collection header says about its rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CollectionTotals {
+    /// Rows whose track is downloaded.
+    pub downloaded: usize,
+    /// Rows whose track is downloading now.
+    pub downloading: usize,
+    /// Length of all rows together, in seconds.
+    pub seconds: u32,
+}
+
 /// Everything the UI renders.
 #[derive(Clone, Debug)]
 pub struct State {
@@ -405,6 +453,8 @@ pub struct State {
     /// `State` is a public field bag that tests build with struct-update
     /// syntax, and the cache self-heals if a caller assigns `library` directly.
     pub liked_cache: Arc<Mutex<LikedCache>>,
+    /// Internal, like `liked_cache`: see [`State::collection_totals`].
+    pub collection_cache: Arc<Mutex<CollectionCache>>,
     pub queue: QueueSnapshot,
     pub playback: PlaybackState,
     /// The currently loaded/playing track, if any.
@@ -494,6 +544,7 @@ impl Default for State {
         Self {
             library: Library::default(),
             liked_cache: Arc::new(Mutex::new(LikedCache::default())),
+            collection_cache: Arc::new(Mutex::new(CollectionCache::default())),
             queue: QueueSnapshot::default(),
             playback: PlaybackState::Stopped,
             track: None,
@@ -540,7 +591,7 @@ impl State {
         self.volume = b.volume;
         self.track = b.track;
         self.progress = b.progress;
-        self.downloads = b.downloads;
+        self.set_downloads(b.downloads);
         self.discord_rpc = b.discord_rpc;
         self.crossfade = b.crossfade;
         self.remember_crossfade(b.crossfade);
@@ -582,6 +633,121 @@ impl State {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         cache.key = None;
+        drop(cache);
+        self.forget_collection();
+    }
+
+    /// Replace the download state after a backend event. Prefer this over
+    /// assigning [`Self::downloads`]: a swap of one track for another leaves the
+    /// number of downloaded tracks unchanged.
+    pub fn set_downloads(&mut self, downloads: DownloadState) {
+        self.downloads = downloads;
+        self.forget_collection();
+    }
+
+    fn collection_cache(&self) -> std::sync::MutexGuard<'_, CollectionCache> {
+        self.collection_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn forget_collection(&self) {
+        let mut cache = self.collection_cache();
+        cache.pinned = None;
+        cache.totals = None;
+    }
+
+    fn collection_key(&self, tracks: &[Track], source: Option<&str>) -> CollectionKey {
+        use std::hash::{Hash, Hasher};
+        let track_ids = (!is_library_collection(source)).then(|| {
+            let mut ids = std::collections::hash_map::DefaultHasher::new();
+            for track in tracks {
+                track.id.hash(&mut ids);
+            }
+            ids.finish()
+        });
+        let playlists = &self.library.playlists;
+        CollectionKey {
+            playlists: (playlists.as_ptr() as usize, playlists.len()),
+            downloaded: self.downloads.downloaded.len(),
+            downloading: self.downloads.downloading.len(),
+            tracks: LikedKey::of(tracks),
+            track_ids,
+            source: source.map(str::to_owned),
+        }
+    }
+
+    /// The totals a collection header shows for `tracks`, the rows of `source`.
+    ///
+    /// Headers ask on every frame, so for the lists that can be long (Liked and
+    /// playlists) the answer is remembered until the library or the downloads
+    /// change. The others are short, and as quick to count as to recognise.
+    #[must_use]
+    pub fn collection_totals(&self, tracks: &[Track], source: Option<&str>) -> CollectionTotals {
+        let count = || {
+            let mut totals = CollectionTotals::default();
+            for track in tracks {
+                totals.downloaded += usize::from(self.downloads.downloaded.contains(&track.id));
+                totals.downloading += usize::from(self.downloads.downloading.contains(&track.id));
+                totals.seconds = totals.seconds.saturating_add(track.duration.unwrap_or(0));
+            }
+            totals
+        };
+        if !is_library_collection(source) {
+            return count();
+        }
+        let key = self.collection_key(tracks, source);
+        let mut cache = self.collection_cache();
+        if let Some((last, totals)) = &cache.totals {
+            if *last == key {
+                return *totals;
+            }
+        }
+        let totals = count();
+        cache.totals = Some((key, totals));
+        #[cfg(test)]
+        {
+            cache.builds += 1;
+        }
+        totals
+    }
+
+    /// Whether any of `tracks`, the rows of `source`, is pinned offline by a
+    /// fully-downloaded playlist other than the one being viewed.
+    ///
+    /// Collection headers ask on every frame, so the answer is remembered until
+    /// the library, the downloads or the viewed rows change, and computing it is
+    /// one index lookup per pinned track rather than a comparison of every
+    /// viewed row with every one of them.
+    #[must_use]
+    pub fn pinned_by_other_playlist(&self, tracks: &[Track], source: Option<&str>) -> bool {
+        let own_playlist = source.and_then(|s| s.strip_prefix("playlist:"));
+        let key = self.collection_key(tracks, source);
+        let mut cache = self.collection_cache();
+        if let Some((last, answer)) = &cache.pinned {
+            if *last == key {
+                return *answer;
+            }
+        }
+        let mut pinning = self
+            .library
+            .playlists
+            .iter()
+            .filter(|p| {
+                Some(p.id.as_str()) != own_playlist
+                    && playlist_fully_downloaded(p, &self.downloads.downloaded)
+            })
+            .peekable();
+        let answer = pinning.peek().is_some() && {
+            let viewed = SongIndex::new(tracks);
+            pinning.any(|p| p.tracks.iter().any(|t| viewed.contains(t)))
+        };
+        cache.pinned = Some((key, answer));
+        #[cfg(test)]
+        {
+            cache.builds += 1;
+        }
+        answer
     }
 
     /// A cached lookup for whether a song is liked, by song identity rather
@@ -1102,6 +1268,99 @@ mod tests {
         let after_unlike = state.liked_index();
         assert!(!Arc::ptr_eq(&after_like, &after_unlike));
         assert!(!after_unlike.contains(&liked_track("a")));
+    }
+
+    /// The Download button asks this on every frame: an unchanged screen must not
+    /// compare the library again, and every change must be seen at once.
+    #[test]
+    fn the_pinned_answer_is_computed_once_per_change() {
+        let mut state = State::default();
+        state.set_library(Library {
+            playlists: vec![Playlist {
+                id: "p".into(),
+                name: "P".into(),
+                tracks: vec![liked_track("a"), liked_track("b")],
+            }],
+            ..Library::default()
+        });
+        let builds = |state: &State| state.collection_cache.lock().expect("cache").builds;
+        let downloaded = |ids: &[&str]| DownloadState {
+            downloaded: ids.iter().map(|id| (*id).to_owned()).collect(),
+            ..DownloadState::default()
+        };
+        let viewed = vec![liked_track("b"), liked_track("c")];
+
+        state.set_downloads(downloaded(&["a", "c"]));
+        assert!(!state.pinned_by_other_playlist(&viewed, None));
+        let before = builds(&state);
+        for _ in 0..100 {
+            assert!(!state.pinned_by_other_playlist(&viewed, None));
+        }
+        assert_eq!(builds(&state), before, "nothing changed, nothing computed");
+
+        // The same number of downloads, but now the playlist is complete.
+        state.set_downloads(downloaded(&["a", "b"]));
+        assert!(state.pinned_by_other_playlist(&viewed, None));
+        // Its own playlist does not count, and other rows are other rows.
+        assert!(!state.pinned_by_other_playlist(&viewed, Some("playlist:p")));
+        assert!(!state.pinned_by_other_playlist(&[liked_track("c")], None));
+        // Emptying the playlist unpins them.
+        state.set_library(Library::default());
+        assert!(!state.pinned_by_other_playlist(&viewed, None));
+    }
+
+    /// The same for the counts and the total length, on the screens whose lists
+    /// can be thousands of rows long.
+    #[test]
+    fn collection_totals_are_counted_once_per_change() {
+        let mut state = State::default();
+        let library = |ids: &[&str]| Library {
+            liked: ids.iter().map(|id| liked_track(id)).collect(),
+            ..Library::default()
+        };
+        let downloads = |done: &[&str], active: &[&str]| DownloadState {
+            downloaded: done.iter().map(|id| (*id).to_owned()).collect(),
+            downloading: active.iter().map(|id| (*id).to_owned()).collect(),
+            ..DownloadState::default()
+        };
+        let totals = |state: &State| {
+            let t = state.collection_totals(&state.library.liked, Some("liked"));
+            (t.downloaded, t.downloading)
+        };
+        let builds = |state: &State| state.collection_cache.lock().expect("cache").builds;
+
+        state.set_library(library(&["a", "b", "c"]));
+        state.set_downloads(downloads(&["a", "x"], &["b"]));
+        assert_eq!(totals(&state), (1, 1));
+        let before = builds(&state);
+        for _ in 0..100 {
+            assert_eq!(totals(&state), (1, 1));
+        }
+        assert_eq!(builds(&state), before, "nothing changed, nothing counted");
+
+        // As many downloads as before, but other ones.
+        state.set_downloads(downloads(&["a", "b"], &["c"]));
+        assert_eq!(totals(&state), (2, 1));
+        // As many likes as before, but other ones, even in the same memory.
+        let mut liked = std::mem::take(&mut state.library.liked);
+        liked[0].id = "z".into();
+        state.set_library(Library {
+            liked,
+            ..Library::default()
+        });
+        assert_eq!(totals(&state), (1, 1));
+
+        // A page that is not part of the library is counted each time: a new
+        // page may sit exactly where the previous one was.
+        let mut page = vec![liked_track("a")];
+        page[0].duration = Some(90);
+        let shown = state.collection_totals(&page, Some("album:1"));
+        assert_eq!((shown.downloaded, shown.seconds), (1, 90));
+        page[0].id = "q".into();
+        assert_eq!(
+            state.collection_totals(&page, Some("album:1")).downloaded,
+            0
+        );
     }
 
     /// `set_library` must invalidate even when the caller reuses the same liked

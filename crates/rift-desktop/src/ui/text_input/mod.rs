@@ -275,7 +275,11 @@ impl Ui {
         } else if caret_x_local < st.scroll_x {
             st.scroll_x = caret_x_local;
         }
-        st.scroll_x = st.scroll_x.max(0.0);
+        // Never scroll past the end of the text: after a long value shrank, the
+        // caret rule alone kept the old offset and left what remained out of
+        // view on the left. The 2 px are the caret's room, as above.
+        let max_scroll = self.text_width(text, &style.text) - content.w + 2.0;
+        st.scroll_x = st.scroll_x.min(max_scroll).max(0.0);
 
         let color = if text.is_empty() {
             style.placeholder_color

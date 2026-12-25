@@ -845,6 +845,58 @@ fn sidebar_playlist_plain_click_still_navigates() {
     );
 }
 
+/// Holding on to a playlist and pressing Alt+Down repeatedly must keep moving it,
+/// all the way down a list longer than the sidebar. It used to lose the focus
+/// after the first move, when the rows started gliding.
+#[test]
+fn alt_down_keeps_moving_the_same_playlist() {
+    let _guard = lock_for_flows();
+    let mut ui = Ui::new();
+    let mut state = base_state();
+    let template = state.library.playlists[0].clone();
+    state.library.playlists = (0..30)
+        .map(|n| {
+            let mut playlist = template.clone();
+            playlist.id = format!("long-{n}");
+            playlist.name = format!("Playlist {n}");
+            playlist
+        })
+        .collect();
+    let mut actions = Vec::new();
+    press_release(&mut ui, &mut state, &mut actions, playlist_center(0), 1.0);
+    let row_id = super::row::playlist_row_id("long-0");
+    assert_eq!(ui.focused_id(), Some(row_id));
+
+    let mut time = 2.0;
+    for step in 0..29 {
+        actions.clear();
+        let mut input = input_at((900.0, 300.0), time);
+        input.modifiers.alt = true;
+        input.keys = vec![KeyInput {
+            key: Key::Down,
+            pressed: true,
+            repeat: false,
+            modifiers: input.modifiers,
+        }];
+        frame(&mut ui, &mut state, &mut actions, input);
+        assert!(
+            matches!(actions.as_slice(), [Action::MovePlaylist { from, to }]
+                if *from == step && *to == step + 1),
+            "press {step}: {actions:?}"
+        );
+        // The backend answers with the new order while the rows still glide.
+        let moved = state.library.playlists.remove(step);
+        state.library.playlists.insert(step + 1, moved);
+        for _ in 0..60 {
+            time += 0.016;
+            let mut input = input_at((900.0, 300.0), time);
+            input.delta_time = 0.016;
+            frame(&mut ui, &mut state, &mut actions, input);
+        }
+        assert_eq!(ui.focused_id(), Some(row_id), "press {step} kept the focus");
+    }
+}
+
 /// Alt+Down on the focused playlist row moves it one slot down; Alt+Up at the
 /// top of the list is a no-op (old UI keyboard reorder parity).
 #[test]

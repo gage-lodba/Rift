@@ -250,6 +250,25 @@ impl Ui {
         self.menu_item_full(rect, id, label, icon, shortcut, danger, 10.0)
     }
 
+    /// Tell the open popup about a row that is scrolled out of view and not
+    /// drawn, so that the arrow keys can move onto it. Without this the last
+    /// visible row of a scrolling submenu was the end of the menu.
+    ///
+    /// Returns whether Enter or Space activated the row: it can still have the
+    /// focus after the wheel scrolled it away.
+    #[must_use]
+    pub fn menu_item_offscreen(&mut self, rect: Rect, id: Id) -> bool {
+        if self.popup_depth == 0 {
+            return false;
+        }
+        self.popup_items.push((id, rect));
+        // Focus is dropped from an id that is missing here.
+        if !self.focus_order.contains(&id) {
+            self.focus_order.push(id);
+        }
+        self.focus == Some(id) && self.keyboard_activated()
+    }
+
     /// Menu item with an explicit id (needed when the label changes between
     /// frames, e.g. "Play"/"Pause").
     pub fn menu_item_with_id(

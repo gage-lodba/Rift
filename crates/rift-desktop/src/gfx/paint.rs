@@ -292,7 +292,7 @@ impl Prim {
 
 /// One clipped group of primitives. The clip is applied as a scissor to every
 /// primitive in the layer; `None` = no clipping.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layer {
     pub clip: Option<Rect>,
     pub prims: Vec<Prim>,
@@ -401,6 +401,18 @@ impl PaintList {
             clear,
             ..Self::default()
         }
+    }
+
+    /// Whether drawing this frame would leave the screen exactly as `shown` did.
+    /// A frame that brings texture changes never does: they alter pixels that
+    /// the primitives only refer to.
+    #[must_use]
+    pub fn same_picture(&self, shown: &Self) -> bool {
+        self.created.is_empty()
+            && self.updated.is_empty()
+            && self.dropped.is_empty()
+            && self.clear == shown.clear
+            && self.layers == shown.layers
     }
 
     /// Start a new clipping layer. Layers are drawn in push order.

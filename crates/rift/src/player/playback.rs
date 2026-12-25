@@ -8,7 +8,9 @@ use rift_types::{ArtistRef, PlaybackState, Progress, RepeatMode, Track};
 use tracing::{debug, error, info, warn};
 
 use super::nav::play_next;
-use super::state::{emit_queue, emit_queue_quiet, emit_state, PlayerCore, PlayerShared};
+use super::state::{
+    emit_queue, emit_queue_quiet, emit_state, Claim, Handoff, PlayerCore, PlayerShared, TrackBytes,
+};
 use crate::audio::{AudioCmd, CROSSFADE_CANCELLED};
 use crate::backend::BackendInner;
 use crate::event::BackendEvent;
@@ -194,7 +196,44 @@ pub(crate) fn adopt_fetched_duration(track: &mut Track, dur: f64) -> bool {
     true
 }
 
-/// Whether a position tick should start a crossfade into the next track.
+/// How long before the overlap window opens the next track starts downloading.
+///
+/// Fetching only once the window was open spent the overlap on the download: the
+/// outgoing track ran out mid-fade, or ended first and the same track was
+/// fetched all over again.
+pub(crate) const PREFETCH_LEAD: f64 = 15.0;
+
+/// How often a finished prefetch looks whether the overlap window has opened,
+/// while something is playing.
+const CROSSFADE_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The overlap, in seconds, for the track playing now: the setting, but never
+/// more than half the track. A longer one would start fading a short interlude
+/// out while it is still fading in, so it was barely heard.
+fn crossfade_overlap(core: &PlayerCore) -> f64 {
+    if core.duration > 0.0 {
+        core.crossfade.min(core.duration / 2.0)
+    } else {
+        core.crossfade
+    }
+}
+
+/// The length of a fade that starts now: the overlap, or what is left of the
+/// track when that is less (a slow download, a seek close to the end), so the
+/// outgoing track reaches silence instead of being cut off part-way down.
+pub(super) fn crossfade_fade(core: &PlayerCore) -> std::time::Duration {
+    let overlap = crossfade_overlap(core);
+    let fade = if core.duration > 0.0 {
+        // The floor keeps a last-moment start a very short ramp, not a click.
+        (core.duration - core.position).max(0.1).min(overlap)
+    } else {
+        overlap
+    };
+    std::time::Duration::try_from_secs_f64(fade).unwrap_or_default()
+}
+
+/// Whether a position tick should reserve and prefetch the next track for a
+/// crossfade.
 ///
 /// Records the arm — keyed by [`PlayerCore::generation`] — when it returns
 /// `true`, so the watcher fires at most once per track. Pure, so the rules this
@@ -205,7 +244,8 @@ pub(crate) fn adopt_fetched_duration(track: &mut Track, dur: f64) -> bool {
 ///   overlap itself (and the repeat is a hard replay);
 /// * a crossfade already armed for this generation, or a prefetched pick still
 ///   in flight, must not draw a second target;
-/// * the tick has to be inside the overlap window at the end of the track.
+/// * the tick has to be within [`PREFETCH_LEAD`] of the overlap window at the
+///   end of the track (the fade itself waits for the window, [`crossfade_hold`]).
 ///
 /// Keys the arm on the generation rather than a bool so a seek that clears the
 /// flag (to re-evaluate the window) and a new track both behave correctly.
@@ -216,7 +256,7 @@ pub(crate) fn should_arm_crossfade(core: &mut PlayerCore, position: f64) -> bool
         && core.duration > 0.0
         && core.crossfade_armed_for != Some(core.generation)
         && core.pending_next.is_none()
-        && core.duration - position <= core.crossfade;
+        && core.duration - position <= crossfade_overlap(core) + PREFETCH_LEAD;
     if arm {
         core.crossfade_armed_for = Some(core.generation);
     }
@@ -432,23 +472,15 @@ fn start_prepared_playback(backend: &Arc<BackendInner>, request: PlayRequest) {
         // once they have all arrived: skipping quickly through a queue used to
         // leave one full, memory-buffered download running per skipped track.
         //
-        // A crossfade prefetch may already hold this very track: it finished
-        // downloading but could not start (paused, or the position had left the
-        // overlap window). Use those bytes instead of fetching them again.
-        let kept = shared.prefetched.lock_safe().take_for(&track.id);
-        let fetched = match kept {
-            Some(ready) => {
-                debug!("playing {} from the bytes its prefetch kept", track.id);
-                Some(Ok(ready))
-            }
-            None => {
-                crate::util::until_abandoned(
-                    crate::fetch::fetch_track(&backend.downloads.dir, &track.id),
-                    || shared.core.lock_safe().generation != generation,
-                )
-                .await
-            }
-        };
+        // A crossfade prefetch may already have this very track, or be busy
+        // downloading it. Use those bytes instead of fetching them again.
+        let claim = shared.prefetched.lock_safe().claim_for(&track.id);
+        let fetched = obtain(
+            claim,
+            crate::fetch::fetch_track(&backend.downloads.dir, &track.id),
+            || shared.core.lock_safe().generation != generation,
+        )
+        .await;
         let Some(fetched) = fetched else {
             debug!("abandoned the superseded fetch for {}", track.id);
             return;
@@ -720,7 +752,7 @@ async fn announce_track(
     backend.emit(BackendEvent::Library(lib.data.clone()));
 }
 
-/// Why a fetched crossfade target cannot be handed to the audio thread yet.
+/// Why a crossfade target cannot be handed to the audio thread yet.
 ///
 /// This is the *pre-send* gate: the prefetch may still be in flight while
 /// playback moves on. Once the command has been sent, the audio thread owns the
@@ -736,12 +768,12 @@ pub(super) enum CrossfadeHold {
     Stale,
     /// Playback was paused (or stopped) before the command was sent. Sending it
     /// would make the audio thread load and start a track the user asked to
-    /// pause; the pin is left for the natural end-of-track path instead.
+    /// pause; the prefetch waits for the resume.
     Paused,
-    /// A backward seek pulled the position back out of the overlap window.
-    /// Sending it would cut the song short, so the pin is left for the natural
-    /// end-of-track path (a hard cut).
-    LeftWindow,
+    /// The position is not inside the overlap window: it has not been reached
+    /// yet, or a backward seek left it. Sending it would cut the song short, so
+    /// the prefetch waits for the window.
+    OutsideWindow,
 }
 
 /// Decide whether a fetched crossfade target may be handed to the audio thread.
@@ -749,9 +781,10 @@ pub(super) enum CrossfadeHold {
 /// Pure, so the exactly-once rule this enforces is testable without a network
 /// fetch or an audio device: a target may be sent only while the prefetch is
 /// still the one that is current (same generation, same pin), playback is still
-/// `Playing`, and the position is still inside the overlap window. Every
-/// rejection leaves the pin in `pending_next` for the natural end-of-track path
-/// (or, when stale, the advance that superseded it has already taken over).
+/// `Playing`, and the position is inside the overlap window. `Paused` and
+/// `OutsideWindow` are waited out with the pin in place, so a track that ends
+/// first still advances to the same pick; `Stale` means whatever superseded the
+/// prefetch has already taken over.
 ///
 /// After the command is sent this gate no longer applies: the audio thread has
 /// loaded (and perhaps paused) the target, so [`finish_crossfade`] checks only
@@ -767,10 +800,27 @@ pub(super) fn crossfade_hold(
     if core.state != PlaybackState::Playing {
         return CrossfadeHold::Paused;
     }
-    if core.duration > 0.0 && core.duration - core.position > core.crossfade {
-        return CrossfadeHold::LeftWindow;
+    let overlap = crossfade_overlap(core);
+    // Crossfade switched off since the prefetch began: there is no window.
+    if overlap <= 0.0 || (core.duration > 0.0 && core.duration - core.position > overlap) {
+        return CrossfadeHold::OutsideWindow;
     }
     CrossfadeHold::None
+}
+
+/// [`crossfade_hold`] for a prefetch that also knows which reservation it was
+/// started for: once a newer one exists it is stale, even when the new pick sits
+/// at the same index.
+pub(super) fn prefetch_hold(
+    core: &PlayerCore,
+    anchor_generation: u64,
+    index: usize,
+    reservation: u64,
+) -> CrossfadeHold {
+    if core.reservation != reservation {
+        return CrossfadeHold::Stale;
+    }
+    crossfade_hold(core, anchor_generation, index)
 }
 
 /// The play identity a crossfade hands the audio thread.
@@ -892,7 +942,10 @@ pub(super) fn finish_crossfade(
     // audio would leave the UI on the old track forever (its events carry the
     // uncommitted generation and the outgoing player has already faded). Commit
     // the audible track instead, relocated by id if the edit moved its row.
-    let pending = core.pending_next == Some(index);
+    // The id is compared too: an edit followed by a new reservation can pin the
+    // same index for a different track.
+    let pending = core.pending_next == Some(index)
+        && core.queue.get(index).is_some_and(|t| t.id == target_id);
     if !pending && decoded.is_err() {
         // Nothing started, so a cleared pin simply means a newer edit won.
         return CrossfadeAckOutcome::Superseded;
@@ -963,15 +1016,48 @@ pub(super) fn finish_crossfade(
             // does not draw the same broken track again a moment later (and
             // toast the same error once per transition until the cycle ends).
             core.pending_next = None;
+            core.crossfade_failed_for = Some(core.generation);
             CrossfadeAckOutcome::Failed
         }
     }
 }
 
+/// The bytes of a track: the ones a prefetch has or is about to have (`claim`),
+/// or else those of `fetch`. `None` once `abandoned` says nobody needs them.
+async fn obtain(
+    claim: Option<Claim>,
+    fetch: impl std::future::Future<Output = anyhow::Result<TrackBytes>>,
+    abandoned: impl Fn() -> bool,
+) -> Option<anyhow::Result<TrackBytes>> {
+    match claim {
+        Some(Claim::Ready(track)) => return Some(Ok(track)),
+        Some(Claim::Loading(rx)) => {
+            debug!("waiting for the prefetch that is already running");
+            if let Ok(track) = crate::util::until_abandoned(rx, &abandoned).await? {
+                return Some(Ok(track));
+            }
+            // That one failed or stopped early; this start gets its own attempt.
+        }
+        None => {}
+    }
+    crate::util::until_abandoned(fetch, abandoned).await
+}
+
+/// [`obtain`] for a prefetch: it also goes on when it is stale as long as a
+/// playback start waits for its bytes (Next, pressed during the download).
+async fn obtain_ahead(
+    claim: Option<Claim>,
+    fetch: impl std::future::Future<Output = anyhow::Result<TrackBytes>>,
+    handoff: &Handoff,
+    stale: impl Fn() -> bool,
+) -> Option<anyhow::Result<TrackBytes>> {
+    obtain(claim, fetch, || !handoff.wanted() && stale()).await
+}
+
 /// Begin a crossfade into the next track: draw it now, fetch it in the
-/// background, and once its bytes are ready overlap it with the current track
-/// via [`AudioCmd::Crossfade`]. Triggered by the position watcher as the current
-/// track nears its end.
+/// background, wait for the overlap window, then overlap it with the current
+/// track via [`AudioCmd::Crossfade`]. Triggered by the position watcher
+/// [`PREFETCH_LEAD`] seconds before that window opens.
 ///
 /// Nothing is committed before the audio thread acknowledges the decode:
 /// `current`, the generation and the duration all move only once the target is
@@ -988,7 +1074,7 @@ pub(crate) fn begin_crossfade(backend: &Arc<BackendInner>) {
     let shared = Arc::clone(&backend.player);
     let library = Arc::clone(&backend.library);
 
-    let (index, anchor_gen, fade) = {
+    let (index, anchor_gen, reservation) = {
         let mut core = shared.core.lock_safe();
         // The watcher decided to arm a moment ago, outside this lock. Re-check
         // the conditions it judged against values a concurrent command can
@@ -1010,28 +1096,41 @@ pub(crate) fn begin_crossfade(backend: &Arc<BackendInner>) {
         let Some(next) = super::nav::reserve_next(&mut core) else {
             return;
         };
-        (next, core.generation, core.crossfade)
+        (next, core.generation, core.reservation)
     };
 
-    info!("crossfading to queue index {index}");
+    info!("prefetching queue index {index} for a crossfade");
 
     let runtime = backend.runtime.clone();
     let task_backend = Arc::clone(backend);
     runtime.spawn(async move {
         let backend = task_backend;
-        let Some(track) = shared.core.lock_safe().queue.get(index).cloned() else {
-            return;
+        let handoff = Arc::new(Handoff::default());
+        // An earlier prefetch dropped by a queue edit may have this very track,
+        // or be downloading it; use that instead of starting again.
+        let (track, claim) = {
+            let core = shared.core.lock_safe();
+            if prefetch_hold(&core, anchor_gen, index, reservation) == CrossfadeHold::Stale {
+                return;
+            }
+            let Some(track) = core.queue.get(index).cloned() else {
+                return;
+            };
+            let mut slot = shared.prefetched.lock_safe();
+            let claim = slot.claim_for(&track.id);
+            slot.loading(&track.id, &handoff);
+            (track, claim)
         };
         // Same early stop as a normal play: once this prefetch is stale (the
         // anchor track was replaced, or the pick it was made for is gone) its
-        // bytes can never be used.
-        let fetched = crate::util::until_abandoned(
+        // bytes can never be used, unless the replacement is this very track.
+        let fetched = obtain_ahead(
+            claim,
             crate::fetch::fetch_track(&backend.downloads.dir, &track.id),
+            &handoff,
             || {
-                matches!(
-                    crossfade_hold(&shared.core.lock_safe(), anchor_gen, index),
-                    CrossfadeHold::Stale
-                )
+                prefetch_hold(&shared.core.lock_safe(), anchor_gen, index, reservation)
+                    == CrossfadeHold::Stale
             },
         )
         .await;
@@ -1040,67 +1139,88 @@ pub(crate) fn begin_crossfade(backend: &Arc<BackendInner>) {
             return;
         };
         match fetched {
-            Ok((data, duration)) => {
-                let fade = std::time::Duration::from_secs_f64(fade.max(0.0));
-                let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-                // Last chance to withhold the command: the user may have paused,
-                // skipped or seeked while the fetch ran. The hold check, the
-                // token fetch and the send happen under the core lock on purpose:
-                // a queue edit clears `pending_next` under the same lock, so
-                // either we see the edit (and defer) or the edit's `emit_queue`
-                // bumps the token after we release (and the audio thread drops
-                // the command before starting it).
-                let (seek_epoch, send_failed) = {
+            Ok(ready) => {
+                {
                     let core = shared.core.lock_safe();
-                    match crossfade_hold(&core, anchor_gen, index) {
-                        CrossfadeHold::None => {}
-                        CrossfadeHold::Stale => {
-                            debug!("discarding stale crossfade for {}", track.id);
-                            return;
-                        }
-                        // In both deferrals the pick stays pinned, so this is
-                        // still the track that plays next — by a hard cut at
-                        // the natural end. Keep its bytes for that start.
-                        CrossfadeHold::Paused => {
-                            debug!("crossfade target ready but playback is paused; deferring");
-                            shared
-                                .prefetched
-                                .lock_safe()
-                                .keep(&track.id, data, duration);
-                            return;
-                        }
-                        CrossfadeHold::LeftWindow => {
-                            debug!(
-                                "crossfade target ready but position left the overlap window; \
-                                 deferring"
-                            );
-                            shared
-                                .prefetched
-                                .lock_safe()
-                                .keep(&track.id, data, duration);
-                            return;
-                        }
+                    // Under this lock no start can claim the download between
+                    // the delivery and the parking below.
+                    let mut slot = shared.prefetched.lock_safe();
+                    let Some((data, duration)) = handoff.deliver(ready) else {
+                        debug!("{} was already waited for; playing it now", track.id);
+                        return;
+                    };
+                    // Checked under the lock `stop` cancels under, so bytes are
+                    // never parked for a player that has already been stopped.
+                    if prefetch_hold(&core, anchor_gen, index, reservation) == CrossfadeHold::Stale
+                    {
+                        debug!("discarding stale crossfade for {}", track.id);
+                        return;
                     }
-                    let token = shared.crossfade_epoch.fetch_add(1, Ordering::SeqCst) + 1;
-                    // The target starts on the audio thread before the manager
-                    // has committed it, so its play identity must be the
-                    // generation `commit_crossfade` will assign: `anchor_gen + 1`.
-                    // Until then its events are dropped by the generation gate,
-                    // as they are for good if this acknowledgement is superseded.
-                    let play_id = crossfade_play_id(anchor_gen);
-                    (
-                        core.seek_epoch,
-                        shared
-                            .audio
-                            .send(AudioCmd::Crossfade(
-                                data,
-                                fade,
-                                Some(ack_tx),
-                                token,
-                                play_id,
-                            ))
-                            .is_err(),
-                    )
+                    // Parked in the shared slot rather than held here, so a hard
+                    // start that comes before the window (Next, a track that ends
+                    // early) plays these bytes instead of fetching them again.
+                    slot.keep(&track.id, data, duration);
+                }
+                let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                // Wait for the overlap window, then hand the target over. The
+                // hold check, the token fetch and the send happen under one core
+                // lock on purpose: a queue edit clears `pending_next` under the
+                // same lock, so either we see the edit (and give up) or the
+                // edit's `emit_queue` bumps the token after we release (and the
+                // audio thread drops the command before starting it).
+                let (seek_epoch, duration, send_failed) = loop {
+                    // Created before the check, so a tick right after it counts.
+                    let ticked = shared.ticked.notified();
+                    let paused = {
+                        let core = shared.core.lock_safe();
+                        let hold = prefetch_hold(&core, anchor_gen, index, reservation);
+                        match hold {
+                            CrossfadeHold::None => {
+                                let kept = shared.prefetched.lock_safe().take_for(&track.id);
+                                let Some((data, duration)) = kept else {
+                                    debug!("the prefetched {} was already used", track.id);
+                                    return;
+                                };
+                                let fade = crossfade_fade(&core);
+                                info!(
+                                    "crossfading to queue index {index} over {:.1}s",
+                                    fade.as_secs_f64()
+                                );
+                                let token =
+                                    shared.crossfade_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+                                // The target starts on the audio thread before
+                                // the manager has committed it, so its play
+                                // identity must be the generation
+                                // `commit_crossfade` will assign: `anchor_gen + 1`.
+                                // Until then its events are dropped by the
+                                // generation gate, as they are for good if this
+                                // acknowledgement is superseded.
+                                let play_id = crossfade_play_id(anchor_gen);
+                                let sent = shared.audio.send(AudioCmd::Crossfade(
+                                    data,
+                                    fade,
+                                    Some(ack_tx),
+                                    token,
+                                    play_id,
+                                ));
+                                break (core.seek_epoch, duration, sent.is_err());
+                            }
+                            CrossfadeHold::Stale => {
+                                debug!("discarding stale crossfade for {}", track.id);
+                                return;
+                            }
+                            // The pick stays pinned meanwhile, so a track that
+                            // ends first still advances to it, by a hard cut.
+                            CrossfadeHold::Paused | CrossfadeHold::OutsideWindow => {}
+                        }
+                        hold == CrossfadeHold::Paused
+                    };
+                    if paused {
+                        // For as long as the pause lasts, even overnight.
+                        ticked.await;
+                    } else {
+                        tokio::time::sleep(CROSSFADE_POLL).await;
+                    }
                 };
                 if send_failed {
                     // The audio thread is gone, so the outgoing track is silent
@@ -1372,6 +1492,93 @@ mod tests {
         // Non-finite/zero values are not lengths.
         assert_eq!(published_duration(f64::NAN, 0.0, None), 0.0);
         assert_eq!(adoptable_duration(f64::INFINITY, 0.0), 0.0);
+    }
+
+    /// Next, pressed while the next track is still being prefetched, waits for
+    /// that download. It used to be stopped and started again from zero.
+    #[tokio::test]
+    async fn a_start_takes_over_the_running_prefetch_of_its_track() {
+        use super::{obtain, obtain_ahead};
+        use crate::player::state::{Claim, Handoff, PrefetchSlot};
+        use crate::util::ABANDON_POLL;
+        use std::sync::Arc;
+
+        let bytes = || (b"audio".to_vec(), 12.0);
+        let slow = async {
+            // Several checks long, all of which find the prefetch stale.
+            tokio::time::sleep(ABANDON_POLL * 3).await;
+            Ok(bytes())
+        };
+        let mut slot = PrefetchSlot::default();
+        let handoff = Arc::new(Handoff::default());
+        slot.loading("b", &handoff);
+        let claim = slot.claim_for("b");
+        assert!(matches!(claim, Some(Claim::Loading(_))));
+        let prefetch = async {
+            let ready = obtain_ahead(None, slow, &handoff, || true).await;
+            let ready = ready.expect("not abandoned").expect("fetched");
+            assert!(handoff.deliver(ready).is_none(), "the start got the bytes");
+        };
+        let never = async { panic!("the start must not download the track again") };
+        let (started, ()) = tokio::join!(obtain(claim, never, || false), prefetch);
+        assert_eq!(started.expect("wanted").expect("bytes"), bytes());
+    }
+
+    /// Without a start that waits (or once it gave up too) a stale prefetch still
+    /// ends early, and a start whose prefetch ended without bytes fetches itself.
+    #[tokio::test]
+    async fn a_prefetch_nobody_waits_for_is_still_abandoned() {
+        use super::{obtain, obtain_ahead};
+        use crate::player::state::{Handoff, PrefetchSlot};
+        use std::sync::Arc;
+
+        let mut slot = PrefetchSlot::default();
+        let handoff = Arc::new(Handoff::default());
+        slot.loading("b", &handoff);
+        let endless = std::future::pending;
+        assert!(obtain_ahead(None, endless(), &handoff, || true)
+            .await
+            .is_none());
+        assert!(slot.claim_for("other").is_none(), "another track starts");
+
+        slot.loading("b", &handoff);
+        drop(slot.claim_for("b"));
+        assert!(obtain_ahead(None, endless(), &handoff, || true)
+            .await
+            .is_none());
+        let back = handoff.deliver((Vec::new(), 1.0));
+        assert!(
+            back.is_some(),
+            "the bytes are not lost to a start that left"
+        );
+
+        slot.loading("b", &handoff);
+        let claim = slot.claim_for("b");
+        drop(handoff);
+        let own = async { Ok((b"own".to_vec(), 1.0)) };
+        let fetched = obtain(claim, own, || false).await;
+        assert_eq!(fetched.expect("wanted").expect("bytes").0, b"own");
+    }
+
+    /// Adding a song to the queue re-arms the crossfade watcher so the new song
+    /// can be found, but must not fetch a target that just failed all over again.
+    #[test]
+    fn adding_a_track_does_not_retry_a_target_that_failed_to_decode() {
+        use crate::player::{playback::should_arm_crossfade, queue::append_tracks};
+
+        let mut core = awaiting_ack_core();
+        core.crossfade_armed_for = Some(core.generation);
+        let anchor = core.generation;
+        let broken = Err("decode error: unsupported codec".to_owned());
+        let outcome = finish_crossfade(&mut core, anchor, 1, "b", &broken, 0.0, 0);
+        assert_eq!(outcome, CrossfadeAckOutcome::Failed);
+
+        append_tracks(&mut core, vec![queued_track("c")]);
+        assert!(!should_arm_crossfade(&mut core, 195.2));
+
+        // Only for this transition: the next track crossfades as usual.
+        core.generation += 1;
+        assert!(should_arm_crossfade(&mut core, 195.4));
     }
 
     /// The reported bug: a crossfade target that fetched but failed to decode

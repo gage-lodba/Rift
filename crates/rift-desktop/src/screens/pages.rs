@@ -539,7 +539,8 @@ pub fn collection_head(
     actions: &mut Vec<Action>,
     head: CollectionHead<'_>,
 ) -> f32 {
-    let y = track_list::collection_meta(ui, head.x, head.y, head.w, head.tracks);
+    let seconds = state.collection_totals(head.tracks, head.source).seconds;
+    let y = track_list::collection_meta(ui, head.x, head.y, head.w, head.tracks.len(), seconds);
     track_list::head_actions(
         ui,
         state,

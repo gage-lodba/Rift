@@ -161,6 +161,10 @@ fn dedupe_new(core: &PlayerCore, tracks: Vec<Track>) -> Vec<Track> {
 /// Append `tracks` to the end of the queue. Appending never shifts existing
 /// indices, so the shuffle history stays valid. If nothing is playing, signals
 /// to start at the first newly added track.
+///
+/// The crossfade watcher may have looked for a next track already and found the
+/// queue at its end; it is un-armed so that it finds the one added here. Not
+/// after a target that failed to decode: that one would only be drawn again.
 pub fn append_tracks(core: &mut PlayerCore, tracks: Vec<Track>) -> AddOutcome {
     let start = core.queue.len();
     let new = dedupe_new(core, tracks);
@@ -168,6 +172,9 @@ pub fn append_tracks(core: &mut PlayerCore, tracks: Vec<Track>) -> AddOutcome {
         return AddOutcome::EmitOnly;
     }
     core.queue.extend(new);
+    if core.pending_next.is_none() && core.crossfade_failed_for != Some(core.generation) {
+        core.crossfade_armed_for = None;
+    }
     match core.current {
         Some(_) => AddOutcome::EmitOnly,
         None => AddOutcome::PlayIndex(start),

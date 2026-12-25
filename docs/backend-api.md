@@ -172,7 +172,7 @@ impl BackendEvents {
 * Tokio `unbounded` mpsc underneath. Producers never block; the UI must drain
   **every frame** (`while let Some(ev) = events.try_recv() { state.apply(ev) }`)
   or a long-lived play session grows the queue. At ~4 progress events/s this is
-  trivial for a 60 fps drain.
+  trivial even at the 20 frames per second of a window at rest.
 * Ordering is FIFO per producer; there is no cross-producer total order (audio
   pump vs command threads), so treat the bus as *broadcast state changes*, not
   as a transactional log. The launch snapshot comes from `bootstrap()`, not from
@@ -313,7 +313,9 @@ called on the UI thread never blocks on disk in the normal path. `flush()`
 (and shutdown flush/drop) is the barrier: when it returns true, the newest
 snapshot for every write queued before it has been attempted — not that every
 save succeeded. The contents are flushed to the storage device before the
-rename (a flush failure is logged and the publish still happens), so
+rename. A flush that fails (disk full, over quota, I/O error) fails the write
+and keeps the previous file; only a filesystem that has no flush at all is
+logged and published anyway. So
 `shutdown`/`flush` returning means the *content* is durable rather than only
 visible in the page cache. Startup **loads** remain synchronous. The pre-repair
 snapshot is also written synchronously, through the same `util::atomic_write`
@@ -740,7 +742,8 @@ responsibility and has a native equivalent:
   the backend logs and degrades (no panic).
 * **Discord Rich Presence** — the RPC IPC is implemented in-repo by the
   `rift-discord` crate (official RPC protocol: named pipe / Unix socket, v1
-  handshake, `SET_ACTIVITY`, clear; no OAuth/voice/chat commands). The transport
+  handshake, `SET_ACTIVITY`, clear; no OAuth/voice/chat commands). Each frame is
+  sent in a single write, as Discord's IPC guide requires. The transport
   services the protocol's control opcodes instead of treating them as corruption:
   a `PING` from Discord is answered with a `PONG` carrying the same payload,
   `PONG`/unknown opcodes are skipped, a frame carrying another command's nonce is
@@ -750,7 +753,7 @@ responsibility and has a native equivalent:
   keepalive or an opcode from a newer protocol revision cannot end a healthy
   session. On Unix a candidate `discord-ipc-N` that belongs to another user is
   skipped (the search order ends in shared directories such as `/tmp`). On Unix the
-  socket carries a 250 ms read/write timeout, shorter than the backend's 500 ms
+  socket carries a 1 s read/write timeout, shorter than the backend's 2.5 s
   per-command deadline, so a silent peer is an I/O error and the worker thread
   retires/reconnects normally instead of being abandoned. A Windows named pipe
   has no std timeout (an interruptible read needs unsafe FFI, which the crate
@@ -759,8 +762,10 @@ responsibility and has a native equivalent:
   a thread/socket per stall, and it resumes when one of them ends (Discord quit
   or restarted). An activity posted before the cap can remain visible until
   Discord clears it (clearing needs a request). The backend
-  keeps its dedicated thread, coalescing and 15 s/60 s pacing; enabled state
-  comes from settings and `set_discord_rpc`. A track that restarts (repeat-one,
+  keeps its dedicated thread, coalescing and 15 s/60 s pacing (an update that did
+  not get through is retried before the 60 s heartbeat: after 5 s when Discord is
+  closed or dropped the connection, after 15 s when it did not answer in time);
+  enabled state comes from settings and `set_discord_rpc`. A track that restarts (repeat-one,
   replay) is detected as a same-identity `Track`; the presence is cleared, left
   clear briefly so Discord registers a real state change, then re-posted with the
   new `(start, end)` timestamps. The audio event loop also ignores position ticks

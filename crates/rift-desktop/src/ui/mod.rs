@@ -901,6 +901,15 @@ impl Ui {
         }
     }
 
+    /// Cover `rect` for everything drawn after this call: no hover, click,
+    /// secondary click or wheel reaches what is underneath. For a floating card
+    /// that is drawn first; call it after the card's own controls. Menus are
+    /// drawn on top of such a card and are not affected.
+    pub fn block_pointer(&mut self, rect: Rect) {
+        // `end_frame` replaces this list, so it holds for this frame only.
+        self.blockers.push(rect);
+    }
+
     fn in_blocker(&self, pos: Vec2) -> bool {
         self.popup_depth == 0 && self.blockers.iter().any(|r| r.contains(pos.x, pos.y))
     }

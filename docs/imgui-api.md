@@ -145,7 +145,8 @@ the UI consumed the frame).
   `*_pressed`/`*_released` edge on the *current* frame only (they are cleared by
   `InputState::end_frame()`).
 * `MouseWheel { delta }` → `scroll`: `LineDelta(x,y)` → `(x*40.0, y*40.0)`
-  (a notch scrolls ~40 logical px); `PixelDelta(p)` → `(p.x, p.y)`.
+  (a notch scrolls ~40 logical px); `PixelDelta(p)` is physical →
+  `(p.x / scale_factor, p.y / scale_factor)`.
 * `KeyboardInput { event, .. }` → push
   `KeyInput { key, pressed: state.is_pressed(), repeat: event.repeat, modifiers }`
   when `!event.repeat || state.is_pressed()`. Text-producing keys also set
@@ -509,7 +510,9 @@ ui::scroll_area_stable_dynamic(id, rect, |ui, content| { …; (out, content_h) }
 * `ScrollResponse { hovered, scrolled, offset, max_offset, content_rect, viewport }`.
 * Offsets are retained per id. Switching views:
   `ui.reset_scroll(id)`; restore: `ui.set_scroll_offset(id, offset)` /
-  `ui.scroll_offset(id)` / `ui.scroll_content_height(id)`.
+  `ui.scroll_offset(id)` / `ui.scroll_content_height(id)`. Keyboard focus moving
+  to a row that is scrolled out: `ui.scroll_into_view(id, top, height, view_h)`
+  after the container was drawn (applies from the next frame).
 * With `scroll_area_stable`, the gutter is always reserved (the old `.main` uses
   `scrollbar-gutter: stable` so card grids don't reflow).
 
@@ -555,7 +558,10 @@ ui.popup(menu_id, kebab_rect, Size::new(180.0, 3.0 * MENU_ITEM_HEIGHT),
 * Items: `ui.menu_item(rect, label, Option<Icon>, Option<&str> shortcut, danger)`,
   `ui.menu_item_with_id`, `ui.menu_item_indented` (.menu-sub-option),
   `ui.menu_item_submenu(rect, label, icon, expanded)` (draws the ▸/▾ caret for
-  inline-expanded submenus), `ui.menu_separator(rect)`. Constants:
+  inline-expanded submenus), `ui.menu_separator(rect)`. A row that is scrolled
+  out and not drawn must still be announced with
+  `ui.menu_item_offscreen(rect, id)`, or the arrow keys stop before it; it returns
+  whether Enter/Space activated that row. Constants:
   `MENU_ITEM_HEIGHT = 33.0` (8px padding + 17px line box),
   `MENU_MIN_CONTENT_WIDTH = 180.0` (menu min-width 190 − 10 padding).
 * State helpers: `ui.popup_open() -> Option<Id>`, `ui.is_popup_open(id)`,
@@ -577,7 +583,9 @@ restarts its timer (ui-spec §6.5).
 
 Overlays.rs note: the UI already paints toasts/tooltips/popups in the deferred
 top layer. If the app wants a *custom* card (e.g. the update banner), draw it
-inside `ui.deferred(|ui| …)` and it will land on top.
+inside `ui.deferred(|ui| …)` and it will land on top. Draw it before the content
+underneath and call `ui.block_pointer(rect)` after its own controls, so that no
+hover, click, right click or wheel reaches what it covers.
 
 ## Focus, keyboard, cursor
 

@@ -304,6 +304,11 @@ pub fn update_banner(ui: &mut Ui, state: &mut State, actions: &mut Vec<Action>, 
         {
             actions.push(Action::DismissUpdateBanner);
         }
+
+        // Nothing under the card may react. Without this a click on the text or
+        // padding played the queue row underneath, and a right click opened the
+        // menu of a song in the main list.
+        ui.block_pointer(rect);
     });
 }
 

@@ -206,7 +206,7 @@ impl App {
             ControllerEvent::Queue(queue) => self.state.queue = queue,
             ControllerEvent::Progress(progress) => self.state.progress = progress,
             ControllerEvent::Library(library) => self.state.set_library(library),
-            ControllerEvent::Downloads(downloads) => self.state.downloads = downloads,
+            ControllerEvent::Downloads(downloads) => self.state.set_downloads(downloads),
             ControllerEvent::DownloadProgress { id, permille } => {
                 // A progress tick queued just before a finish/remove snapshot
                 // must not recreate a bar for a track no longer in flight.
@@ -787,6 +787,60 @@ mod tests {
             height: 1,
             rgba: vec![1, 2, 3, 255],
         })
+    }
+
+    /// The event loop stops drawing once nobody touches the window and a few
+    /// frames in a row show the same picture, so a screen on which nothing
+    /// happens has to produce one: a value that keeps wandering would keep the
+    /// whole loop, and the graphics card, busy for good. What does move must
+    /// still make a difference.
+    #[test]
+    fn a_quiet_screen_settles_on_one_picture() {
+        for view in [
+            "home",
+            "search",
+            "liked",
+            "settings",
+            "artist",
+            "artist-songs",
+            "album",
+            "playlist",
+        ] {
+            let mut app = App::new(true, Controller::new_preview());
+            app.set_preview_view(view);
+            app.state.playback = rift_types::PlaybackState::Paused;
+            app.state.downloads.downloading.clear();
+            let mut time = 0.0;
+            let mut frame = |app: &mut App, delta_time: f32| {
+                time += f64::from(delta_time);
+                app.tick();
+                app.frame(InputState {
+                    viewport: crate::ui::Rect::new(0.0, 0.0, 1160.0, 740.0),
+                    time,
+                    delta_time,
+                    // On a row, so hover states take part.
+                    mouse_pos: (700.0, 450.0),
+                    mouse_in_window: true,
+                    ..InputState::default()
+                })
+            };
+            for _ in 0..120 {
+                frame(&mut app, 1.0 / 60.0);
+            }
+            let settled = frame(&mut app, 0.016);
+            for _ in 0..40 {
+                assert!(
+                    frame(&mut app, 0.05).same_picture(&settled),
+                    "{view} keeps changing by itself"
+                );
+            }
+
+            app.state.progress.position += 20.0;
+            assert!(
+                !frame(&mut app, 0.05).same_picture(&settled),
+                "{view} must show the new position"
+            );
+        }
     }
 
     /// A failed page reply must become the retryable `page_error` state, and a

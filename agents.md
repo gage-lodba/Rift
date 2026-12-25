@@ -262,8 +262,7 @@ target*/                   build output, git-ignored; don't commit
 Git conventions that matter when you look around: the tree is LF-normalized
 (`.gitattributes`), the default branch is `main`, and `.gitignore` excludes
 `target/`, `target-*`, `/artifacts/`, `/release-assets/`, `*.log`, `/.probe/`,
-`/scratch/`, `__pycache__/` and `/CLAUDE.md`. A tracked agent-instructions file must
-therefore not be named `CLAUDE.md`; `agents.md` is not ignored.
+`/scratch/`, and `__pycache__/`.
 
 ### 3.2 The crates
 
@@ -429,7 +428,7 @@ The subset of Discord's local RPC protocol Rift needs: version-1 handshake, then
 
 - Transport is a local named pipe (Windows) / Unix socket; frames are
   `opcode: u32 LE` + `length: u32 LE` + UTF-8 JSON. On Unix the socket is opened with a
-  250 ms read/write timeout (`SOCKET_IO_TIMEOUT`) so the blocking worker retires on a
+  1 s read/write timeout (`SOCKET_IO_TIMEOUT`) so the blocking worker retires on a
   stall; the Windows named-pipe `File` has no std timeout (see §5.3 for the bounded
   fallback in the backend).
 - The client answers `PING` with `PONG`, skips `PONG`/unknown opcodes and frames carrying
@@ -518,7 +517,9 @@ pub use player::AudioStream;
   one home-page request however many calls are waiting (`wait::SingleFlight`). Callers that
   waited take that fetch's outcome, including its failure (the fallback version for this
   call; `Error::Bootstrap` for the visitor id, which `Client::post` treats as transient).
-  Nothing is remembered: the next call that finds the cache/pool empty fetches again. The
+  The version scrape repeats itself once after a transient failure, inside the flight,
+  because a request sent with the fallback version gets a final 400. Nothing is remembered:
+  the next call that finds the cache/pool empty fetches again. The
   home-page request itself is built once, in `transport::get_home_page`, so the two scrapes
   cannot drift apart again (one used to go out without the consent cookie).
 - **Parsing** (`parse.rs`) is deliberately tolerant: skip unknown renderers, warn when
@@ -880,18 +881,25 @@ UI-thread safe.
   sends are non-blocking channel pushes. Snapshot-under-lock then emit-after-unlock lets
   an older snapshot be sent last and stick until the next unrelated event; don't
   reintroduce that shape.
-- **A deferred crossfade keeps what it downloaded.** When the prefetch finishes but cannot
-  start (paused, or the position left the overlap window) the pick stays pinned and its
-  bytes go into `PlayerShared::prefetched` (`PrefetchSlot`, one track). The hard start
-  that follows takes them (`take_for`) instead of downloading the same track again; a
+- **A finished prefetch parks its bytes and waits.** They go into
+  `PlayerShared::prefetched` (`PrefetchSlot`, one track) and the prefetch task polls until
+  the overlap window opens, through a backward seek, with the pick pinned; during a pause it
+  sleeps until the next position tick (`PlayerShared::ticked`) instead. A hard start that
+  comes first takes them (`claim_for`) instead of downloading the same track again, and so
+  does a new reservation of the same track after a queue edit. The slot lists a download that
+  is still running too: the start then waits for it, which also keeps it from being abandoned
+  as stale (`Handoff::wanted`), and fetches the track itself if it ends without bytes. A
   start of any other track, a newer prefetch, or `stop` drops them. Lock order: take
   `prefetched` alone, or last under `core` — never `core` while holding it.
-- **Crossfade** (0..=12 s, 0 = hard cut) arms once per generation when `Playing`,
-  repeat ≠ `One`, the duration is known and the remaining time is inside the window.
-  It pins the next index (`pending_next`), prefetches it, and commits only while that
-  generation/pin is current and playback is still `Playing` inside the window. Any
-  invalidation (skip, pause, repeat/shuffle/queue edit, backward seek, slow prefetch)
-  falls back to a hard cut at the natural end. Preserve these gates when changing playback.
+- **Crossfade** (0..=12 s, at most half the playing track, 0 = hard cut) arms once per
+  reservation when `Playing`, repeat ≠ `One`, the duration is known and the remaining time
+  is within `PREFETCH_LEAD` (15 s) of the overlap window. It pins the next index
+  (`pending_next`), prefetches it, and starts only while that generation/pin/`reservation`
+  is current and playback is `Playing` inside the window; the fade is never longer than
+  what is left of the track. A repeat/shuffle/queue edit that drops the pin un-arms the
+  watcher so a new pick can be reserved; the `reservation` number is what keeps the old
+  prefetch from acting on it. A skip or a prefetch that is still not finished falls back to
+  a hard cut. Preserve these gates when changing playback.
 - Shuffle keeps an ordered played-set/history covering every track once before repeating;
   Previous walks it; every queue mutation remaps history (`remap_history`) and drops a
   stale `pending_next`. Pure mutations live in `player/queue.rs`. The queue never holds a
@@ -944,8 +952,9 @@ UI-thread safe.
   64-path cap sends an overflow path's write inline on the caller's thread (durability
   over latency, logged, never silently dropped). One FIFO thread serializes writes and
   publishes each atomically (unique temp file in the target directory → write →
-  `sync_all` → rename; Unix also syncs the directory). A UI-thread command never waits on
-  disk in the normal path; `flush()` is the barrier (when it returns true, the newest
+  `sync_all` → rename; Unix also syncs the directory). A failed `sync_all` fails the write
+  and keeps the old file, unless the filesystem has no flush at all. A UI-thread command
+  never waits on disk in the normal path; `flush()` is the barrier (when it returns true, the newest
   snapshot for every write queued before it has been attempted) and shutdown flushes. A
   failed write is logged, recorded (last file/reason + count) and surfaced as one
   coalesced `Error` toast per burst by a backend watchdog; it is not retried.
@@ -1026,7 +1035,10 @@ UI-thread safe.
   `stream::fetch_to_path` against `is_current_attempt`). Workers take their token from
   `begin_claim` (claim + token under one lock acquisition), and a failure reported by a
   worker whose token is stale is a silent `Canceled`, never a toast or a requeue.
-- Retry exists only for **kept-offline** playlists (`playlist_fully_downloaded`): up to 5
+- Send download snapshots only through `Downloads::publish` (snapshot + send under one lock):
+  batches report concurrently, and an older snapshot sent last leaves a row "Downloading…".
+- Retry exists only for **kept-offline** playlists (`playlist_kept_offline`; a track another
+  batch is still downloading counts as present, as it does for the auto-download on add): up to 5
   passes with 0/30 s/1 m/2 m/4 m delays (capped), one coalesced toast, and an
   `is_online()` short-circuit that gives up while offline. Other failures fail immediately
   with a toast; gave-up ids stay in `failed` so the row offers retry, and re-claiming
@@ -1063,10 +1075,12 @@ UI-thread safe.
   republishes the position to the OS session and Discord (both extrapolate from the
   last position they were given). Volume/shuffle/open-URI/raise/quit are not offered.
 - `discord.rs` owns presence policy on its own thread: pushes coalesced with
-  `MIN_INTERVAL = 15 s`, re-asserted by a `HEARTBEAT = 60 s`; a same-track restart clears
-  presence, waits `PRESENCE_REFRESH_GAP = 500 ms`, re-posts (so Discord's elapsed timer
-  resets for repeat-one/replay). Each command's caller waits `IPC_TIMEOUT = 500 ms`; on
-  Unix the transport sets a 250 ms socket read/write timeout so a silent peer fails as an
+  `MIN_INTERVAL = 15 s`, retried after the same interval when an update got
+  no answer or after `RECONNECT_INTERVAL = 5 s` when Discord is closed or dropped the
+  connection (`Error::is_disconnected`), re-asserted by a `HEARTBEAT = 60 s`; a same-track
+  restart clears presence, waits `PRESENCE_REFRESH_GAP = 500 ms`, re-posts (so Discord's elapsed timer
+  resets for repeat-one/replay). Each command's caller waits `IPC_TIMEOUT = 2.5 s`; on
+  Unix the transport sets a 1 s socket read/write timeout so a silent peer fails as an
   I/O error and the worker retires/reconnects instead of being abandoned. The Windows
   named-pipe `File` has no std timeout (an interruptible read needs unsafe Win32 FFI,
   which this crate forbids), so the backend bounds that case instead: at most
@@ -1078,7 +1092,9 @@ UI-thread safe.
   sender — keep that order, it is what makes the mark visible to the exiting thread. An
   activity that was already posted can remain visible until Discord clears it, because
   clearing it would need one more request.
-- `rift-discord` decodes a frame body **after** looking at the opcode (`frame::RawFrame`):
+- `rift-discord` sends each frame in **one** write (`frame::write_raw`; Discord's IPC guide
+  forbids splitting header and body) and decodes a frame body **after** looking at the
+  opcode (`frame::RawFrame`):
   only a `FRAME` must be JSON; a `PING` payload is echoed back byte for byte, `PONG` and
   unknown opcodes are skipped undecoded, and a `CLOSE` is a close whatever its body is. On
   Unix a candidate socket owned by another user is refused before connecting
@@ -1158,6 +1174,7 @@ never `rift`. `lib.rs` modules: `app`, `controller`, `cover`, `gfx`, `preview` (
 
 | Path | Owns |
 |---|---|
+| `src/pacing.rs` | `FramePacer`: when the next frame is due and whether it must be presented (part of the binary, like `main.rs`) |
 | `src/main.rs` | `main()`, dev `Args` parsing, startup order, `NativeApp` (`ApplicationHandler`), window creation, redraw loop, winit→`InputState` translation, `WindowCommand` execution, startup timing logs, screenshot early-return |
 | `src/app.rs` | `pub struct App`: owns `State` + `Ui` + `Controller`; `tick()`, `frame()`, `dispatch_ui()`, `WindowCommand`, cover-texture cache/trimming, toast lifetime |
 | `src/state.rs` | `State` (everything rendered), `View`, `SearchState`, `Action` (the single UI→app vocabulary), `ResizeEdge`, small helpers |
@@ -1219,15 +1236,34 @@ behaviour is not verified there).
 `window.is_maximized()` into state → `paint = app.frame(input)` → `renderer.frame(&paint)` →
 reveal window on first successful present → execute `app.take_window_commands()`
 (`Drag`, `Minimize`, `ToggleMaximize`, `Close`, `BeginResize(edge)`) → update OS cursor from
-`app.cursor_shape` → `input.end_frame()` → `request_redraw()`. `about_to_wait` re-arms
-`WaitUntil(now + 16 ms)` and requests a redraw (repainting every frame is intentional for
-animations, and Windows stops delivering redraws when occluded). The present is what paces
-that loop to the display, so a frame that presented nothing (zero-sized/minimized window,
-or `renderer.frame` returned `Err`) sets `unpresented`: `redraw()` then skips its own
-`request_redraw()` and `about_to_wait` requests one only when `redraw_due` says a full
-`FRAME_INTERVAL` (16 ms) has passed — otherwise the loop would spin a core (and log
-`render failed` every iteration). `about_to_wait` also runs `App::tick()` itself whenever
-no frame has done so for `HIDDEN_TICK_INTERVAL` (250 ms; `hidden_tick_due`): a hidden or
+`app.cursor_shape` → `input.end_frame()`.
+
+**When the next frame is due** (`src/pacing.rs`, `FramePacer`; no window or clock needed to
+test it). Widgets do not announce changes. Each new `PaintList` is compared with the one on
+screen (`PaintList::same_picture`; a frame with texture uploads never matches), so a missed
+trigger costs one look, not a stale window:
+
+- **Within 500 ms of any window event:** every frame is presented and `redraw()` chains the
+  next `request_redraw()` itself; the present paces the loop to the display.
+- **No input, but the picture changes** (equalizer, spinner, toast): `FRAME_INTERVAL`
+  (16 ms, ~60 fps) on `about_to_wait`'s timer, whatever the display's refresh rate.
+- **At rest** (three identical frames, no input): the frame is only rebuilt, every 50 ms, and
+  `renderer.frame` is skipped, except for one refresh a second. A rest is cut out of the next
+  `delta_time`, or a hover transition would start part-way through.
+- **Not presented** (zero-sized/minimized window, swapchain to rebuild, `Err`): the 16 ms
+  timer, because nothing else throttles the loop (it would spin a core and log
+  `render failed` every iteration).
+
+A `RedrawRequested` the loop did not ask for (`FramePacer::redrawing`) counts as a window
+event, so an exposed window is repainted. So does one that arrives without `about_to_wait`
+having run since the last: Windows holds the loop while a window is moved or resized and only
+delivers messages, so the timer is dead and each redraw has to chain the next. For the same
+reason `window_event` requests its own redraw instead of leaving it to `about_to_wait`.
+
+New animations need nothing special, but they must *settle*: a value that never stops moving
+keeps the loop at 60 fps (`a_quiet_screen_settles_on_one_picture` checks every screen).
+
+`about_to_wait` also runs `App::tick()` itself whenever no frame has done so for `HIDDEN_TICK_INTERVAL` (250 ms; `hidden_tick_due`): a hidden or
 occluded window gets no `RedrawRequested`, and nothing else drains the backend's event
 channel or runs the reachability probe.
 
@@ -1304,7 +1340,9 @@ screens include `liked_index()` (a cached `Arc<SongIndex>`, rebuilt when
 `set_library()` is called or when the liked list's allocation changes — replace
 the library through `set_library()`; a direct `library` assignment self-heals via
 the allocation key, but an in-place element edit needs `set_library`),
-`download_status()`, `download_fraction()`, `request_cover()`, `pinned_ids()`.
+`download_status()`, `download_fraction()`, `request_cover()`, `pinned_ids()`, and
+`collection_totals()` / `pinned_by_other_playlist()` (cached for the collection header, which
+asks every frame; replace the download state through `set_downloads()` for the same reason).
 
 `View`: `Home`, `Search`, `Liked`, `Settings`, `Playlist(String)`, `Artist(String)`,
 `ArtistSongs(String)`, `Album(String)`. `SearchTab`: `Songs` (default), `Artists`, `Albums`.
@@ -1760,7 +1798,10 @@ framework paints them deferred. Static helpers: `format_duration`, `format_posit
 - Validation layer: enabled by default in debug builds when `VK_LAYER_KHRONOS_validation`
   is installed; `RIFT_VK_VALIDATION=0` opts out, `=1` forces in release; never a hard
   dependency. `RIFT_GFX_STATS=1` logs per-300-frame frame-time/vertex/draw/texture stats.
-  Swapchain `OutOfDate`/`SurfaceLost` recreate and drop the frame; `DeviceLost` is fatal by
+  Swapchain `OutOfDate` recreates the swapchain and drops the frame; `SurfaceLost` also makes
+  a new `Surface` (`discard_lost_surface`: the old swapchain must be gone first).
+  `Renderer::frame` returns `FrameOutcome::{Presented, Skipped}`, and only after `Presented`
+  may the next redraw be chained — anything else is paced by the timer. `DeviceLost` is fatal by
   design (no device-recreation path): `gfx::is_device_lost` recognises it anywhere in a
   frame error's cause chain and `main.rs` logs it once, exits the event loop and — in
   `exiting` — leaks the dead renderer instead of dropping it (vulkano's teardown unwraps
@@ -1783,7 +1824,8 @@ content **and** chrome:
 
 1. window fill (`theme.bg`), then window-anchored overlays (`chrome::toast`,
    `chrome::update_banner`) **early** so their buttons latch presses before the
-   player/queue underneath (they still paint deferred/on top);
+   player/queue underneath (they still paint deferred/on top); the banner then calls
+   `ui.block_pointer`, so nothing it covers reacts at all;
 2. `menu::layer` early (consumes the outside click that dismisses an open menu);
 3. main view: Home uses `scroll_area_stable_dynamic` and returns content height; every other
    view goes through `pages::page` inside `with_clip(main)`, falling back to Home;
@@ -2263,6 +2305,10 @@ cheap first:
    `EmbarkStudios/cargo-deny-action` (cargo-deny 0.22.x, the version `deny.toml` was
    validated against).
 
+A separate workflow, `.github/workflows/advisories.yml`, runs `cargo deny check advisories`
+on `main` every day (and by hand), because advisories appear without a push. It uses the
+same pinned action; keep the two pins equal.
+
 Jobs build at **1.88.0**, not `stable`. Actions are pinned to commit SHAs with a version
 comment; never replace a SHA pin with `@vN` (Dependabot updates both). CI never opens a
 swapchain, so no GPU is needed. The workflow is `permissions: contents: read` at the top
@@ -2292,8 +2338,10 @@ needs write access.
   `--preview`). For a new release, the three matrix jobs create one **draft** release on
   demand with `--draft` and upload to it via the preinstalled `gh` CLI + `GITHUB_TOKEN` with
   retries; a concurrent create by a sibling job is accepted only when the release now
-  exists, and a real creation failure fails the job. A tag rerun reuses the existing release
-  (draft or already published) and uploads with `--clobber`, as before.
+  exists, and a real creation failure fails the job. A tag rerun reuses a draft left by a
+  failed run (`--clobber`); an already **published** release is refused by the upload and
+  `checksums` jobs whatever started the run, because rebuilt binaries would not match the
+  public `SHA256SUMS`. Ship different bytes under a new version tag.
   Packaging/installers are out of scope; `release-assets/` staging is git-ignored.
 - A **`checksums`** job (`needs: release`; `contents: write` for the upload plus
   `id-token: write` and `attestations: write` for provenance) downloads the assets from the
@@ -2317,7 +2365,8 @@ needs write access.
   `gh release edit "$tag" --draft=false` only after all three matrix jobs and the checksums
   job succeeded. A failed/expired matrix or checksums job therefore leaves a *new* release
   draft-only — never a public page missing platform assets or checksums. When the release is
-  already published (a tag rerun), the job is a no-op: it never unpublishes or recreates it.
+  already published (this job alone was rerun), the job is a no-op: it never unpublishes or
+  recreates it.
 
 **Release checklist:**
 
@@ -2332,7 +2381,8 @@ needs write access.
    Windows; full, **without** the lock-update switch) → `GATE: PASSED` with **no SKIP rows**
    (an environment skip makes it `GATE: INCOMPLETE`/exit 2); commit.
 5. Tag the release commit and push (annotated tags, message `Rift vX.Y.Z`; follow
-   `git show v0.6.1`).
+   `git show v0.6.1`). Don't create the release on GitHub's website instead: that
+   publishes it at once, and the workflow refuses to add files to a published release.
 6. Verify the workflow published all three assets, `SHA256SUMS`, and the notes read
    correctly; the final `publish` job makes the draft public only after every matrix job and
    the checksums job succeeded, so a partial release stays draft-only. Run
@@ -2758,7 +2808,8 @@ push → verify release assets.
 - No Vulkan device means no window (hard requirement, not a fallback). `gfx::tests`
   self-skip with a message when there is no device; `ui::gallery`'s GPU tests need a device
   and must not run concurrently (`GPU_TEST_LOCK`).
-- Swapchain `OutOfDate`/`SurfaceLost` are recovered by recreation; **`DeviceLost` is a hard
+- Swapchain `OutOfDate`/`SurfaceLost` are recovered by recreation (the latter with a new
+  surface); **`DeviceLost` is a hard
   error by design** (restart the app). Don't bolt on device-lost recovery as a drive-by: a
   rebuild was tried in the 2026-11-27 review and backed out — dropping a renderer whose
   device is lost panics inside vulkano (`FenceSignalFuture`/`PresentFuture` drops unwrap
@@ -2951,7 +3002,7 @@ debounce (`SEARCH_DEBOUNCE_SECS = 0.3` in `app.rs`), the per-frame liked `SongIn
 `library` assignment), the process-wide generated-texture `AtomicBool` (now a `Ui`-owned
 one-shot guard, tested with two `Ui`s), the whole-atlas glyph upload (dirty-rect
 `TextureUpdate::Region`, one batched fence wait per frame), the Discord IPC stall leak (Unix
-250 ms socket deadlines; Windows bounded to 3 abandoned workers), and the launcher's
+1 s socket deadlines; Windows bounded to 3 abandoned workers), and the launcher's
 non-transactional publish (staged + validated + backup/rollback publication). The programmatic text-input focus item is closed too: the inline editors and the
 playlist rename field already autofocus with the caret at the end, and a rename started
 from the sidebar/Home card now navigates to the playlist view that owns the editor, so
@@ -3028,7 +3079,7 @@ counts — those sections are dated evidence, not current prose.
 | **`Action`** | Message a screen emits (navigate/play/like/…) that the controller applies; the only way the UI expresses intent. |
 | **`BackendEvent` / `ControllerEvent`** | Backend→app broadcast events, and the controller's richer per-frame events (async replies, covers, online status). |
 | **generation** | Monotonic counter used to drop stale async results (search/pages/play fetch) so an old reply cannot overwrite newer state. |
-| **crossfade** | Overlap ramp between two tracks; armed once per generation, capped at `MAX_CROSSFADE = 12 s`, falls back to a hard cut on invalidation. |
+| **crossfade** | Overlap ramp between two tracks; prefetched `PREFETCH_LEAD = 15 s` ahead, armed once per reservation, capped at `MAX_CROSSFADE = 12 s` and half the track, falls back to a hard cut on invalidation. |
 | **kept offline / pinned** | A fully downloaded playlist: kept tracks are retried with backoff and re-downloaded when added. |
 | **permille** | Progress unit 0..=1000 used between the downloader and the UI progress bar. |
 | **safe stem** | `fetch::safe_stem(id)`: the injective `~xx` on-disk filename encoding for offline audio. Pre-P5 `_`-folded names remain readable through `fetch::legacy_safe_stem` and are never renamed at load. |

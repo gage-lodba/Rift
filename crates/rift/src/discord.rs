@@ -37,14 +37,23 @@ use tracing::{debug, warn};
 /// out immediately.
 const MIN_INTERVAL: Duration = Duration::from_secs(15);
 
+/// Wait before trying again when Discord is closed or closed the connection.
+///
+/// [`MIN_INTERVAL`] protects updates Discord *received*; here it received
+/// nothing, and looking for its socket is cheap, so the presence can come back
+/// soon after Discord does.
+const RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
+
 /// Poll/coalesce granularity: how often the loop wakes with no new command, to
 /// flush a change that was waiting on the interval and to check the heartbeat.
 const POLL: Duration = Duration::from_secs(1);
 
 /// Idle re-assert: with nothing changing we still re-send occasionally so a
-/// reconnect is retried after Discord is launched/restarted. Kept well above
-/// [`MIN_INTERVAL`] so it rarely delays a real change, and long because the
-/// re-send is otherwise a no-op (Discord dedups an unchanged activity).
+/// Discord that restarted after the last successful push shows the presence
+/// again. (A push that *failed* is retried sooner; see [`Attempt::spacing`].)
+/// Kept well above [`MIN_INTERVAL`] so it rarely delays a real change, and long
+/// because the re-send is otherwise a no-op (Discord dedups an unchanged
+/// activity).
 const HEARTBEAT: Duration = Duration::from_secs(60);
 
 /// Gap between clearing and re-posting the presence when the same track starts
@@ -67,17 +76,22 @@ const PRESENCE_REFRESH_GAP: Duration = Duration::from_millis(500);
 /// cannot be moved into `spawn_blocking`, and an async timeout cannot interrupt
 /// a blocking read from the loop's thread.
 ///
-/// On Unix the transport additionally sets its own 250 ms read/write timeout
-/// (`rift_discord`'s `SOCKET_IO_TIMEOUT`, deliberately half of this), so a peer
-/// that accepts the socket and then goes silent fails as an I/O error and the
+/// On Unix the transport additionally sets its own 1 s read/write timeout
+/// (`rift_discord`'s `SOCKET_IO_TIMEOUT`), so a peer that accepts the socket
+/// and then goes silent fails as an I/O error and the
 /// worker retires normally well before this deadline. This outer deadline still
 /// matters for the Windows named pipe — a `std::fs::File` read has no std
 /// timeout, and interrupting it needs unsafe Win32 calls this crate forbids —
 /// and for a peer that trickles just enough bytes to keep each individual read
 /// under its deadline. A request that reaches this deadline abandons its worker
 /// (see [`IpcWorker`]), bounded per session by [`MAX_ABANDONED_WORKERS`].
-/// Comfortably under [`POLL`] so a slow exchange cannot eat a whole tick.
-const IPC_TIMEOUT: Duration = Duration::from_millis(500);
+///
+/// One request can connect, wait for the handshake's reply and then for the
+/// command's (100-200 ms each on a healthy client), so this has to cover two
+/// socket deadlines. Waiting this long costs only this thread's own loop:
+/// commands queue meanwhile and collapse into one push, and it is still far
+/// below [`MIN_INTERVAL`], so no send slot is lost. Quitting does not wait for it.
+const IPC_TIMEOUT: Duration = Duration::from_millis(2500);
 
 /// How many abandoned IPC workers may be parked at the same time before the
 /// loop stops replacing them.
@@ -105,7 +119,7 @@ const MAX_ABANDONED_WORKERS: u32 = 3;
 /// Split out of the event loop as a small counter so the policy is testable
 /// without real sockets. A slot is taken only when a worker is abandoned after
 /// [`IPC_TIMEOUT`]; a call that returned normally (a reply, or a clean "socket
-/// unusable" `None`) leaves the budget untouched because that worker exits on
+/// unusable" error) leaves the budget untouched because that worker exits on
 /// its own and holds no socket open. The slot is given back by the abandoned
 /// worker's own thread when it ends ([`ParkedSlot`]).
 #[derive(Debug, Default)]
@@ -411,7 +425,8 @@ fn fold(cmd: DiscordCmd, now: &mut Option<Now>, enabled: &mut bool) -> bool {
 }
 
 /// Whether a pending change is due to be pushed, given how long ago the last
-/// push went out (`None` = nothing pushed yet) and whether anything changed.
+/// push went out (`None` = nothing pushed yet), whether anything changed, and the
+/// `spacing` the last push asked for ([`Attempt::spacing`]).
 ///
 /// Pure, so the pacing rule — never inside Discord's refresh window, a change is
 /// due immediately before the first push, and an idle re-assert on the slower
@@ -419,11 +434,51 @@ fn fold(cmd: DiscordCmd, now: &mut Option<Now>, enabled: &mut bool) -> bool {
 /// time (rather than an `Instant`) also means this rule does no `Instant`
 /// subtraction of its own, so it cannot underflow on a machine that booted less
 /// than [`HEARTBEAT`] ago.
-fn push_due(elapsed_since_last_push: Option<Duration>, dirty: bool) -> bool {
+fn push_due(elapsed_since_last_push: Option<Duration>, dirty: bool, spacing: Duration) -> bool {
     match elapsed_since_last_push {
         // Nothing has been sent yet: a change goes out immediately.
         None => dirty,
-        Some(elapsed) => (dirty && elapsed >= MIN_INTERVAL) || elapsed >= HEARTBEAT,
+        Some(elapsed) => (dirty && elapsed >= spacing) || elapsed >= HEARTBEAT,
+    }
+}
+
+/// What [`apply`] did with the current snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Attempt {
+    /// Nothing was sent, so nothing is paced either (a skipped Loading frame must
+    /// not consume the send slot).
+    Skipped,
+    /// Discord took the request.
+    Delivered,
+    /// Discord did not confirm the request: the snapshot is still pending.
+    Failed,
+    /// Discord is closed, or closed the connection: still pending too, but
+    /// nothing was received, so the retry need not be paced like an update.
+    Unreachable,
+    /// The request ran into [`IPC_TIMEOUT`] and its worker was abandoned. Left to
+    /// the heartbeat, because each such retry can park another thread
+    /// ([`MAX_ABANDONED_WORKERS`]).
+    Abandoned,
+}
+
+impl Attempt {
+    /// Whether the pacing clock restarts now.
+    fn paces(self) -> bool {
+        self != Self::Skipped
+    }
+
+    /// Whether the snapshot still has to be sent. A failed one used to count as
+    /// sent, which left the profile without a presence until the next heartbeat.
+    fn still_pending(self) -> bool {
+        matches!(self, Self::Failed | Self::Unreachable)
+    }
+
+    /// How long a pending snapshot waits after this attempt.
+    fn spacing(self) -> Duration {
+        match self {
+            Self::Unreachable => RECONNECT_INTERVAL,
+            Self::Skipped | Self::Delivered | Self::Failed | Self::Abandoned => MIN_INTERVAL,
+        }
     }
 }
 
@@ -451,6 +506,8 @@ async fn event_loop(mut rx: UnboundedReceiver<DiscordCmd>, mut enabled: bool) {
     // subtraction underflows (and panics) on a machine that started Rift less
     // than HEARTBEAT after booting.
     let mut last_send: Option<Instant> = None;
+    // How long after `last_send` a pending change may go out.
+    let mut spacing = MIN_INTERVAL;
 
     let mut ticker = tokio::time::interval(POLL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -479,31 +536,34 @@ async fn event_loop(mut rx: UnboundedReceiver<DiscordCmd>, mut enabled: bool) {
 
         // Send a pending change once MIN_INTERVAL has passed since the last push
         // (so it never lands inside Discord's refresh window), or re-assert on
-        // the slower heartbeat to retry a reconnect. A change arriving during
+        // the slower heartbeat. A push that failed counts as a pending change, so
+        // it is retried after the same interval, or after RECONNECT_INTERVAL when
+        // Discord was not there to receive it. A change arriving during
         // the window waits here and coalesces to the latest, so back-to-back
         // switches send only the final song, once the window clears. Before the
         // first push (`None`) a change is due immediately.
         let elapsed = last_send.map(|last| last.elapsed());
-        if push_due(elapsed, dirty) {
+        if push_due(elapsed, dirty, spacing) {
             // Only advance the interval clock when a push actually went out. A
             // Loading snapshot is skipped (the previous track stays up), so if it
             // reset `last_send` the real Playing push moments later would be held
             // for a whole MIN_INTERVAL — the new song wouldn't show for ~15s.
-            if apply(&mut ipc, &mut connected, &mut stalls, enabled, now.as_mut()).await {
+            let attempt = apply(&mut ipc, &mut connected, &mut stalls, enabled, now.as_mut()).await;
+            if attempt.paces() {
                 last_send = Some(Instant::now());
+                spacing = attempt.spacing();
             }
-            dirty = false;
+            dirty = attempt.still_pending();
         }
     }
 }
 
 /// Push the current snapshot to Discord, clearing the presence when disabled,
 /// stopped, or idle. Connects on demand and drops the connection flag on
-/// failure so the next update retries. Returns whether an IPC operation was
-/// attempted, so the caller only paces the interval on a real push (a skipped
-/// Loading frame must not consume the send slot).
+/// failure so the next try reconnects. The returned [`Attempt`] tells the caller
+/// whether to pace the interval and whether the snapshot still has to go out.
 ///
-/// While the abandonment budget is spent this returns `false` without touching
+/// While the abandonment budget is spent this skips without touching
 /// the socket: spawning another worker would only park it on the same hung peer
 /// (see [`MAX_ABANDONED_WORKERS`]). It works again as soon as one of the parked
 /// workers ends.
@@ -513,12 +573,12 @@ async fn apply(
     stalls: &mut Abandonments,
     enabled: bool,
     now: Option<&mut Now>,
-) -> bool {
+) -> Attempt {
     // Every allowed worker is parked on a hung socket. Keep draining commands
     // in the event loop (so the unbounded channel cannot grow) but spawn nothing
     // until one of them ends and gives its slot back.
     if !stalls.may_spawn() {
-        return false;
+        return Attempt::Skipped;
     }
     let state = now.as_deref().map(|n| n.state);
     // While a new track is still loading, leave the current presence untouched
@@ -527,19 +587,29 @@ async fn apply(
     // it with the real time bar, so a switch reads old-track-with-bar ->
     // new-track-with-bar instead of flashing a barless name in between.
     if enabled && matches!(state, Some(PlaybackState::Loading)) {
-        return false;
+        return Attempt::Skipped;
     }
     let show = enabled && matches!(state, Some(PlaybackState::Playing | PlaybackState::Paused));
     if !show {
         if *connected {
-            if let Err(failure) = dispatch(ipc, stalls, IpcRequest::Clear).await {
-                on_ipc_failure(ipc, connected, stalls, failure);
-            }
-            return true;
+            return match dispatch(ipc, stalls, IpcRequest::Clear).await {
+                Ok(Ok(_)) => Attempt::Delivered,
+                Ok(Err(Unsent::Unanswered)) => Attempt::Failed,
+                // The presence went away with the connection. Forgetting the
+                // connection ends the retries: with presence off, Rift must not
+                // keep knocking just to clear something that is already gone.
+                Ok(Err(Unsent::Unreachable)) => {
+                    *connected = false;
+                    Attempt::Unreachable
+                }
+                Err(failure) => on_ipc_failure(ipc, connected, stalls, failure),
+            };
         }
-        return false;
+        return Attempt::Skipped;
     }
-    let Some(n) = now else { return false };
+    let Some(n) = now else {
+        return Attempt::Skipped;
+    };
 
     // A restarted track produces an activity that differs only in its
     // timestamps, which Discord's client does not reliably treat as a new
@@ -550,8 +620,7 @@ async fn apply(
     if n.forced_refresh {
         debug!("same track restarted; clearing the Discord presence before re-posting");
         if let Err(failure) = dispatch(ipc, stalls, IpcRequest::Clear).await {
-            on_ipc_failure(ipc, connected, stalls, failure);
-            return true;
+            return on_ipc_failure(ipc, connected, stalls, failure);
         }
         // Let Discord process the clear as its own presence state before the new
         // activity arrives; see [`PRESENCE_REFRESH_GAP`].
@@ -559,7 +628,7 @@ async fn apply(
     }
 
     match dispatch(ipc, stalls, IpcRequest::Push(Box::new(build_activity(n)))).await {
-        Ok(Some(reply)) => {
+        Ok(Ok(reply)) => {
             if reply.get("evt").and_then(|e| e.as_str()) == Some("ERROR") {
                 warn!("discord rejected activity: {reply}");
             } else {
@@ -572,16 +641,22 @@ async fn apply(
                 );
             }
             *connected = true;
+            Attempt::Delivered
         }
         // The worker ran the request but the socket was unusable (Discord not
         // running, or the pipe broke). Reconnect on the next paced attempt.
-        Ok(None) => *connected = false,
+        Ok(Err(unsent)) => {
+            *connected = false;
+            match unsent {
+                Unsent::Unreachable => Attempt::Unreachable,
+                Unsent::Unanswered => Attempt::Failed,
+            }
+        }
         // A timed-out call abandons its worker; `on_ipc_failure` takes one slot
         // of the budget (returned when that worker ends) and `dispatch` spawns
         // the replacement lazily on the next paced attempt.
         Err(failure) => on_ipc_failure(ipc, connected, stalls, failure),
     }
-    true
 }
 
 /// Fold a failed dispatch into the event loop's state and the abandonment budget.
@@ -592,13 +667,13 @@ async fn apply(
 /// *before* the worker — and with it the thread's request channel — is dropped,
 /// which is what lets the thread give the slot back when it ends. The "paused"
 /// line is logged when the cap is reached; [`apply`] then stops dispatching
-/// until a parked worker ends.
+/// until a parked worker ends. Returns how [`apply`] reports the attempt.
 fn on_ipc_failure(
     ipc: &mut Option<IpcWorker>,
     connected: &mut bool,
     stalls: &mut Abandonments,
     failure: IpcFailure,
-) {
+) -> Attempt {
     let worker = ipc.take();
     *connected = false;
     let stalled = failure.is_stalled();
@@ -624,6 +699,11 @@ fn on_ipc_failure(
             failure.message()
         );
     }
+    if stalled {
+        Attempt::Abandoned
+    } else {
+        Attempt::Failed
+    }
 }
 
 /// Run one request on the worker, spawning a replacement first if the previous
@@ -633,7 +713,7 @@ async fn dispatch(
     ipc: &mut Option<IpcWorker>,
     stalls: &Abandonments,
     req: IpcRequest,
-) -> Result<Option<serde_json::Value>, IpcFailure> {
+) -> Result<Reply, IpcFailure> {
     let worker = ipc.get_or_insert_with(|| IpcWorker::spawn(stalls));
     worker.call(req).await
 }
@@ -666,11 +746,35 @@ impl IpcFailure {
     }
 }
 
+/// What the worker sends back: Discord's reply frame, or why there is none.
+type Reply = Result<serde_json::Value, Unsent>;
+
+/// Why a request that ran on the worker got no reply. The client has closed its
+/// socket either way, so the next request reconnects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unsent {
+    /// Discord is not running, or it closed the connection.
+    Unreachable,
+    /// Anything else, such as a missed deadline: Discord may have received the
+    /// request.
+    Unanswered,
+}
+
+impl From<&rift_discord::Error> for Unsent {
+    fn from(error: &rift_discord::Error) -> Self {
+        if error.is_disconnected() {
+            Self::Unreachable
+        } else {
+            Self::Unanswered
+        }
+    }
+}
+
 /// One socket operation for the IPC worker. Carries its own reply channel so the
 /// worker never needs a second queue.
 enum IpcRequest {
     /// Post `activity`, then read Discord's reply frame. The reply is that
-    /// frame, or `None` when Discord sent nothing.
+    /// frame, or an [`Unsent`] when Discord sent nothing.
     ///
     /// The activity is owned rather than borrowed so it can cross to the
     /// worker's `'static` thread; boxed because the other variant is tiny.
@@ -693,7 +797,7 @@ enum IpcRequest {
 /// the blocking read (there is no safe way to interrupt it: closing the handle
 /// underneath a read is the one thing that would be worse than a leak), so
 /// `IpcWorker::call` drops it and the next call spawns a fresh worker with a
-/// fresh socket. On Unix the transport's own 250 ms socket timeout normally makes
+/// fresh socket. On Unix the transport's own 1 s socket timeout normally makes
 /// a stalled read return as an I/O error first, so the worker closes its socket
 /// and keeps serving requests instead of being abandoned; abandonment is the
 /// Windows-pipe and slow-drip backstop. Because a peer that stalls every
@@ -702,10 +806,7 @@ enum IpcRequest {
 /// at the cap the loop stops spawning replacements, and it resumes when one of
 /// the parked threads ends and returns its slot.
 struct IpcWorker {
-    tx: UnboundedSender<(
-        IpcRequest,
-        tokio::sync::oneshot::Sender<Option<serde_json::Value>>,
-    )>,
+    tx: UnboundedSender<(IpcRequest, tokio::sync::oneshot::Sender<Reply>)>,
     /// Marked by the loop if it abandons this worker; read by the worker's
     /// thread when it ends.
     fate: Arc<WorkerFate>,
@@ -738,7 +839,7 @@ impl IpcWorker {
     }
 
     /// Run one request, bounded by [`IPC_TIMEOUT`].
-    async fn call(&self, req: IpcRequest) -> Result<Option<serde_json::Value>, IpcFailure> {
+    async fn call(&self, req: IpcRequest) -> Result<Reply, IpcFailure> {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         self.tx
             .send((req, reply_tx))
@@ -758,12 +859,7 @@ impl IpcWorker {
 
 /// The worker's thread body: connect lazily, run requests until the loop drops
 /// its sender (app shutdown), then close the socket.
-fn serve(
-    mut rx: UnboundedReceiver<(
-        IpcRequest,
-        tokio::sync::oneshot::Sender<Option<serde_json::Value>>,
-    )>,
-) {
+fn serve(mut rx: UnboundedReceiver<(IpcRequest, tokio::sync::oneshot::Sender<Reply>)>) {
     let mut client = Client::new(APP_ID);
     let mut connected = false;
     while let Some((req, reply)) = rx.blocking_recv() {
@@ -775,19 +871,15 @@ fn serve(
     }
 }
 
-/// Execute one request against the socket. `None` means the socket is not usable
-/// (Discord isn't running, or the pipe broke), which the loop treats as "retry
-/// later". Replies are dropped rather than propagated: the caller never acts on
-/// a connect or write error differently from any other push failure.
-fn run_request(
-    client: &mut Client,
-    connected: &mut bool,
-    req: IpcRequest,
-) -> Option<serde_json::Value> {
+/// Execute one request against the socket. An `Err` means the socket is not
+/// usable, which the loop treats as "retry later". The error itself is logged
+/// here and only its kind is returned ([`Unsent`]), because all the loop needs
+/// to know is how soon it may retry.
+fn run_request(client: &mut Client, connected: &mut bool, req: IpcRequest) -> Reply {
     if !*connected {
         if let Err(e) = client.connect() {
             debug!("discord not available: {e}");
-            return None;
+            return Err(Unsent::from(&e));
         }
         debug!("discord connected");
         *connected = true;
@@ -803,12 +895,12 @@ fn run_request(
         IpcRequest::Clear => client.clear_activity(),
     };
     match reply {
-        Ok(value) => Some(value),
+        Ok(value) => Ok(value),
         Err(e) => {
-            warn!("discord request failed, dropping the connection: {e}");
+            warn!("discord request failed, reconnecting on the next try: {e}");
             *connected = false;
             client.close();
-            None
+            Err(Unsent::from(&e))
         }
     }
 }
@@ -896,9 +988,9 @@ fn unix_millis() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        anchor, build_activity, fold, presence_line, push_due, unix_millis, Abandonments,
-        DiscordCmd, Now, WorkerFate, HEARTBEAT, MAX_ABANDONED_WORKERS, MIN_INTERVAL,
-        PRESENCE_LINE_MAX,
+        anchor, apply, build_activity, fold, presence_line, push_due, unix_millis, Abandonments,
+        Attempt, DiscordCmd, IpcRequest, IpcWorker, Now, Reply, Unsent, WorkerFate, HEARTBEAT,
+        MAX_ABANDONED_WORKERS, MIN_INTERVAL, PRESENCE_LINE_MAX,
     };
     use rift_types::PlaybackState;
     use std::sync::Arc;
@@ -931,19 +1023,143 @@ mod tests {
     fn changes_are_paced_outside_the_discord_refresh_window() {
         use std::time::Duration;
 
-        assert!(push_due(None, true), "the first change is due immediately");
-        assert!(!push_due(None, false), "nothing to push without a change");
-        assert!(!push_due(Some(Duration::ZERO), true), "inside the window");
         assert!(
-            !push_due(Some(MIN_INTERVAL - Duration::from_secs(1)), true),
+            push_due(None, true, MIN_INTERVAL),
+            "the first change is due immediately"
+        );
+        assert!(
+            !push_due(None, false, MIN_INTERVAL),
+            "nothing to push without a change"
+        );
+        assert!(
+            !push_due(Some(Duration::ZERO), true, MIN_INTERVAL),
+            "inside the window"
+        );
+        assert!(
+            !push_due(
+                Some(MIN_INTERVAL - Duration::from_secs(1)),
+                true,
+                MIN_INTERVAL
+            ),
             "still inside the window"
         );
-        assert!(push_due(Some(MIN_INTERVAL), true), "the window has passed");
-        assert!(!push_due(Some(MIN_INTERVAL), false), "no change, no push");
         assert!(
-            push_due(Some(HEARTBEAT), false),
+            push_due(Some(MIN_INTERVAL), true, MIN_INTERVAL),
+            "the window has passed"
+        );
+        assert!(
+            !push_due(Some(MIN_INTERVAL), false, MIN_INTERVAL),
+            "no change, no push"
+        );
+        assert!(
+            push_due(Some(HEARTBEAT), false, MIN_INTERVAL),
             "an idle heartbeat re-asserts the presence"
         );
+    }
+
+    /// A worker without a socket that gives every request the same reply.
+    fn scripted_worker(reply: Reply) -> IpcWorker {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            while let Some((_request, answer)) = rx.blocking_recv() {
+                let answer: tokio::sync::oneshot::Sender<_> = answer;
+                let _ = answer.send(reply.clone());
+            }
+        });
+        IpcWorker {
+            tx,
+            fate: Arc::new(WorkerFate::default()),
+        }
+    }
+
+    /// A first push connects, shakes hands and posts, so it legitimately takes
+    /// several replies' worth of time. A worker that is merely slow must not be
+    /// abandoned.
+    #[tokio::test]
+    async fn a_slow_worker_is_waited_for() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        std::thread::spawn(move || {
+            while let Some((_request, answer)) = rx.blocking_recv() {
+                let answer: tokio::sync::oneshot::Sender<_> = answer;
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                let _ = answer.send(Ok(serde_json::json!({ "evt": null })));
+            }
+        });
+        let worker = IpcWorker {
+            tx,
+            fate: Arc::new(WorkerFate::default()),
+        };
+        assert!(matches!(worker.call(IpcRequest::Clear).await, Ok(Ok(_))));
+    }
+
+    /// The reported warning: Discord did not answer one update, and the presence
+    /// stayed away for a whole heartbeat. A failed update stays pending and goes
+    /// out again: soon if Discord was not there to receive it, and only after the
+    /// refresh window if it may have been. A delivered one does not.
+    #[tokio::test]
+    async fn a_failed_push_is_retried_without_waiting_for_the_heartbeat() {
+        use std::time::Duration;
+
+        let mut now = None;
+        let mut enabled = true;
+        fold(track_command("Song", "Artist", ""), &mut now, &mut enabled);
+        fold(playing(), &mut now, &mut enabled);
+
+        // The reply, how it counts, and whether it is retried after 5 s / 15 s.
+        for (reply, expected, soon, later) in [
+            (Err(Unsent::Unreachable), Attempt::Unreachable, true, true),
+            (Err(Unsent::Unanswered), Attempt::Failed, false, true),
+            (
+                Ok(serde_json::json!({ "evt": null })),
+                Attempt::Delivered,
+                false,
+                false,
+            ),
+        ] {
+            // Showing the presence, then clearing it.
+            for enabled in [true, false] {
+                let mut ipc = Some(scripted_worker(reply.clone()));
+                let mut connected = true;
+                let mut stalls = Abandonments::default();
+                let attempt =
+                    apply(&mut ipc, &mut connected, &mut stalls, enabled, now.as_mut()).await;
+                assert_eq!(attempt, expected, "enabled: {enabled}");
+                assert!(attempt.paces(), "never two sends inside the interval");
+                for (seconds, due) in [(4, false), (5, soon), (14, soon), (15, later)] {
+                    assert_eq!(
+                        push_due(
+                            Some(Duration::from_secs(seconds)),
+                            attempt.still_pending(),
+                            attempt.spacing()
+                        ),
+                        due,
+                        "{attempt:?} after {seconds} s"
+                    );
+                }
+            }
+        }
+
+        // With presence off, a dropped connection leaves nothing to clear: one
+        // attempt finds that out, and the next does not reconnect.
+        let mut ipc = Some(scripted_worker(Err(Unsent::Unreachable)));
+        let mut connected = true;
+        let mut stalls = Abandonments::default();
+        for expected in [Attempt::Unreachable, Attempt::Skipped] {
+            let attempt = apply(&mut ipc, &mut connected, &mut stalls, false, now.as_mut()).await;
+            assert_eq!(attempt, expected);
+        }
+
+        // An abandoned worker may still be parked: that retry waits.
+        assert!(!push_due(
+            Some(MIN_INTERVAL),
+            Attempt::Abandoned.still_pending(),
+            Attempt::Abandoned.spacing()
+        ));
+        assert!(push_due(
+            Some(HEARTBEAT),
+            Attempt::Abandoned.still_pending(),
+            Attempt::Abandoned.spacing()
+        ));
     }
 
     /// The bounded fallback for a socket read that cannot be interrupted: only an
@@ -956,7 +1172,7 @@ mod tests {
         let mut stalls = Abandonments::default();
         let fate = || Arc::new(WorkerFate::default());
 
-        // A reply — or a clean "socket unusable" `None` — lets the worker retire
+        // A reply — or a clean "socket unusable" error — lets the worker retire
         // on its own, so neither may consume the abandonment budget.
         for _ in 0..16 {
             assert!(

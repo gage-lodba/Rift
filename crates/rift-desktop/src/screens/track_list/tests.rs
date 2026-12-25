@@ -425,10 +425,14 @@ fn collection_meta_counts_songs_and_total_duration() {
         track("2", "B", Some(150)),
         track("3", "C", None),
     ];
-    assert_eq!(collection_meta_text(&tracks), "3 songs • 5 min");
+    let text = |tracks: &[Track]| {
+        let totals = State::default().collection_totals(tracks, None);
+        collection_meta_text(tracks.len(), totals.seconds)
+    };
+    assert_eq!(text(&tracks), "3 songs • 5 min");
     let one = vec![track("1", "A", Some(42))];
-    assert_eq!(collection_meta_text(&one), "1 song • 42 sec");
-    assert_eq!(collection_meta_text(&[]), "0 songs • 0 sec");
+    assert_eq!(text(&one), "1 song • 42 sec");
+    assert_eq!(text(&[]), "0 songs • 0 sec");
 }
 
 #[test]

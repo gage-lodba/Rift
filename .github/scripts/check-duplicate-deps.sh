@@ -76,7 +76,9 @@
 #     boundary.
 #   - Windows: the `windows-*` generation is split by different transitive pins;
 #     `windows-sys` appears for 0.52 (`winit`), 0.60 (`rfd`) and 0.61 (`arboard`,
-#     `dirs-sys`, `mio`) consumers.
+#     `dirs-sys`, `mio`) consumers. `windows-link` splits the same way: `tokio`
+#     1.55 links through 0.101 directly, while `windows-sys` 0.61, the
+#     `windows-core` family and `parking_lot_core` still pin 0.2.
 #   - macOS: the objc2 / core-foundation families split across generations
 #     (`winit` 0.30 pins the 0.5 / 0.9 generation; `arboard`, `cpal` and the
 #     `rfd` stack pull 0.6 / 0.10), and `core-graphics-types` splits with them:
@@ -110,6 +112,8 @@ miniz_oxide v0.8.9
 miniz_oxide v0.9.1
 syn v2.0.119
 syn v3.0.5
+windows-link v0.101.0
+windows-link v0.2.1
 windows-sys v0.52.0
 windows-sys v0.60.2
 windows-sys v0.61.2
@@ -143,7 +147,7 @@ pollster v0.4.0
 pollster v1.0.3
 rand_core v0.10.1
 rand_core v0.9.5
-rand v0.10.4
+rand v0.10.5
 rand v0.9.5
 rustix v0.38.44
 rustix v1.1.4

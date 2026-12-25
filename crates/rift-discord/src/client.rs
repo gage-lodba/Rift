@@ -49,20 +49,24 @@ const MAX_CONTROL_FRAMES: usize = 32;
 /// exits. Setting both deadlines makes such a read return a would-block/
 /// timed-out [`std::io::Error`] (surfaced as [`Error::Io`]) instead.
 ///
-/// 250 ms is deliberately half the presence worker's 500 ms per-request deadline
-/// (`crates/rift/src/discord.rs`'s `IPC_TIMEOUT`): the transport failure must
-/// reach `run_request` while the worker's caller is still waiting, so the client
-/// can close itself and keep serving the next request rather than the caller
-/// timing out and abandoning the worker. Discord answers over the local socket
-/// in microseconds when healthy, so this only fires on a stalled socket.
+/// A healthy Discord takes 100-200 ms to answer a handshake or an activity
+/// (measured against the Linux client), so the deadline leaves room for a busy
+/// one: at 250 ms an ordinary hiccup dropped the connection.
+///
+/// It must also stay below half the presence worker's 2.5 s per-request deadline
+/// (`crates/rift/src/discord.rs`'s `IPC_TIMEOUT`), because one request can wait
+/// for two replies, the handshake's and the command's. The transport failure
+/// then reaches `run_request` while the worker's caller is still waiting, so the
+/// client can close itself and keep serving the next request rather than the
+/// caller timing out and abandoning the worker.
 ///
 /// Windows cannot use this: its transport is a `std::fs::File` named pipe whose
 /// blocking read has no std timeout and cannot be interrupted without unsafe
-/// Win32 calls, which this crate forbids. There the caller's 500 ms deadline and
+/// Win32 calls, which this crate forbids. There the caller's 2.5 s deadline and
 /// its bounded worker abandonment are the only defence (see `IpcWorker` in
 /// `crates/rift/src/discord.rs`).
 #[cfg(unix)]
-const SOCKET_IO_TIMEOUT: Duration = Duration::from_millis(250);
+const SOCKET_IO_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// A Discord Rich Presence IPC client.
 ///
@@ -763,7 +767,7 @@ mod tests {
             "a stalled read is an I/O error: {error}"
         );
         assert!(
-            elapsed < Duration::from_secs(2),
+            elapsed < SOCKET_IO_TIMEOUT * 3,
             "set_activity blocked for {elapsed:?}; the transport deadline must end it"
         );
 
@@ -792,6 +796,34 @@ mod tests {
             }
         }
         assert!(received > 0, "the peer should receive the written frames");
+    }
+
+    /// A busy Discord is not a dead one: a reply that takes several times the
+    /// usual 100-200 ms still counts, and the connection survives it.
+    #[test]
+    #[cfg(unix)]
+    fn a_slow_reply_is_waited_for() {
+        use std::os::unix::net::UnixStream;
+
+        let (stream, mut peer) = UnixStream::pair().expect("create a Unix socket pair");
+        apply_socket_timeouts(&stream).expect("apply the transport deadlines");
+        let discord = std::thread::spawn(move || {
+            let request = frame::read(&mut peer).expect("the command");
+            std::thread::sleep(Duration::from_millis(400));
+            // Echoed back, as Discord does, so the nonce matches.
+            let reply = request.json().expect("a JSON command");
+            frame::write(&mut peer, Opcode::Frame, &reply).expect("the reply");
+            peer
+        });
+        let mut client = Client {
+            client_id: "0".to_owned(),
+            transport: Some(stream),
+        };
+
+        let reply = client.set_activity(&Activity::listening().details("slow"));
+        assert!(reply.is_ok(), "a slow reply was given up on: {reply:?}");
+        assert!(client.is_connected());
+        drop(discord.join().expect("the peer thread"));
     }
 
     /// In-memory transport: frames to read, plus the bytes the client writes.

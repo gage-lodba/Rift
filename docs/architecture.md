@@ -56,7 +56,9 @@ One frame:
 4. `ui.end_frame()` returns a `gfx::paint::PaintList` (layers + primitives +
    texture uploads).
 5. `gfx::Renderer::frame(&paint)` uploads textures, records one command buffer,
-   draws the swapchain image, presents.
+   draws the swapchain image, presents. It is skipped while the picture is the
+   one already on screen: `FramePacer` (`pacing.rs`) compares the two, and slows
+   the loop from the display's rate to 20 looks a second when nothing changes.
 6. `app.rs` applies the returned actions (navigate, play, search, open menu, …)
    through `controller`; state changes are visible on the next frame.
 
@@ -159,8 +161,9 @@ driver accepts":
   time to shave latency), `Opaque` composite alpha when supported, one image more
   than the driver minimum (capped by `max_image_count`), and the requested extent
   clamped into `minImageExtent..=maxImageExtent` / a fixed `currentExtent` on both
-  creation and recreation. `OutOfDate`/`SurfaceLost` recreate the swapchain and
-  drop the frame; `DeviceLost` is reported as an error (there is no device
+  creation and recreation. `OutOfDate` recreates the swapchain and drops the
+  frame; `SurfaceLost` does the same on a new surface, because no swapchain can be
+  created on a lost one; `DeviceLost` is reported as an error (there is no device
   recreation path — the app requires a restart). `main.rs` recognises it
   (`gfx::is_device_lost`), logs it once and exits the event loop instead of
   retrying every frame; on that path the renderer is leaked rather than dropped,

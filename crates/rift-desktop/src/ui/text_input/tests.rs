@@ -44,6 +44,46 @@ fn paste_frame(ui: &mut Ui, id: Id, text: &mut String, paste: &str) {
     let _ = ui.end_frame();
 }
 
+/// Clicks land where the text is drawn: the invisible half of "❤️" has no width,
+/// and counting one put every click after it a letter too far left.
+#[test]
+fn a_click_after_an_invisible_character_lands_where_the_text_is_drawn() {
+    let mut ui = Ui::new();
+    let mut style = TextStyle::new(14.0, Weight::Regular, Color::WHITE);
+    for spacing in [0.0, 1.5] {
+        style.letter_spacing = spacing;
+        let text = "\u{2764}\u{FE0F}abc";
+        for (idx, _) in text.char_indices().filter(|(_, ch)| *ch != '\u{FE0F}') {
+            let mut x = ui.text_width(&text[..idx], &style);
+            if idx > 0 {
+                x += spacing;
+            }
+            assert_eq!(ui.caret_from_x(text, &style, x), idx, "spacing {spacing}");
+        }
+        // A click just past the heart goes after the selector, never between.
+        let heart = ui.text_width("\u{2764}", &style);
+        assert_eq!(ui.caret_from_x("\u{2764}\u{FE0F}", &style, heart), 6);
+    }
+}
+
+/// Replacing a long value with a short one must bring the text back into view:
+/// the field kept the long value's scroll offset and looked empty.
+#[test]
+fn a_field_scrolls_back_when_its_text_shrinks() {
+    let mut ui = Ui::new();
+    let id = Id::from_str("shrink/input");
+    ui.request_focus(id);
+    let mut text = String::new();
+    paste_frame(&mut ui, id, &mut text, &"long ".repeat(60));
+    let scrolled = ui.text_edits.get(&id).expect("state").scroll_x;
+    assert!(scrolled > 0.0, "precondition: the long text scrolled");
+
+    text.clear();
+    paste_frame(&mut ui, id, &mut text, "a");
+    assert_eq!(text, "a");
+    assert_eq!(ui.text_edits.get(&id).expect("state").scroll_x, 0.0);
+}
+
 /// A multi-megabyte Ctrl+V must not be inserted wholesale: the widget caps
 /// it at [`MAX_PASTE_BYTES`] and cuts on a UTF-8 char boundary.
 #[test]

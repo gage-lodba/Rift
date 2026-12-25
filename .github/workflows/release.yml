@@ -9,17 +9,21 @@ name: Release
 #
 # `workflow_dispatch` allows a manual run for testing the build; a manual run
 # from any ref (including a tag named with `--ref`) only creates/updates a
-# *draft*, so a test run can't be mistaken for a release — and it refuses to
-# touch a published release. Manual mode is derived from `github.event_name`,
-# because a dispatch can target a tag ref; only a tag *push* can publish.
+# *draft*, so a test run can't be mistaken for a release. Manual mode is derived
+# from `github.event_name`, because a dispatch can target a tag ref;
+# only a tag *push* can publish.
 #
 # For a new release, the three matrix jobs upload into a *draft* release. A
 # `checksums` job then attaches a `SHA256SUMS` manifest built from those uploaded
 # assets. A final `publish` job flips the release public with `gh release edit
 # --draft=false` only after both have succeeded, so a failed/expired job cannot
-# leave a public release that is missing platform assets or checksums. A tag
-# rerun of an already-published release uploads to it as before; `publish` is
-# then a no-op.
+# leave a public release that is missing platform assets or checksums.
+#
+# A published release is never modified, by a tag rerun either. Builds are not
+# bit-for-bit reproducible, so replacing the binaries one by one under a public
+# `SHA256SUMS` made every download fail verification until the new manifest was
+# up, and for good if the rerun failed half-way. To ship different bytes, tag a
+# new version.
 #
 # Release integrity policy:
 #
@@ -252,29 +256,15 @@ jobs:
           # push is a release.
           if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
             release_tag="${GITHUB_REF_NAME}"
-            manual="false"
           else
             declared=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
             release_tag="v${declared}"
-            manual="true"
           fi
 
           notes="Rift ${release_tag} — native Vulkan build. Download the executable for your platform from the assets below; SHA256SUMS is attached for integrity verification (checksums are not a signature). Rift needs an up-to-date Vulkan-capable GPU driver; audio is resolved and streamed natively (no external downloader). Installers/packaging are out of scope for this conversion: run the binary directly."
 
-          # A manual run must never modify a published release (that path exists
-          # only to test the build). It creates or updates a draft instead. A tag
-          # rerun may reuse a draft left by an earlier failed run; an already
-          # published release (a tag rerun) is uploaded to as before, and the
-          # publish job treats that as a no-op.
-          if gh release view "$release_tag" >/dev/null 2>&1; then
-            if [ "$manual" = "true" ]; then
-              is_draft=$(gh release view "$release_tag" --json isDraft --jq '.isDraft')
-              if [ "$is_draft" != "true" ]; then
-                echo "::error::refusing to upload a manual-run build to the published release $release_tag"
-                exit 1
-              fi
-            fi
-          else
+          # Create the draft unless an earlier failed run (or a sibling) left one.
+          if ! gh release view "$release_tag" >/dev/null 2>&1; then
             # Always create a draft: the `publish` job is the only thing that
             # makes it public, and only after all three matrix jobs uploaded.
             if ! gh release create "$release_tag" --draft --title "Rift $release_tag" --notes "$notes"; then
@@ -285,8 +275,17 @@ jobs:
                 echo "::error::could not create the draft release $release_tag"
                 exit 1
               fi
-              echo "draft release $release_tag already exists (created by a sibling matrix job)"
+              echo "release $release_tag already exists (created by a sibling matrix job)"
             fi
+          fi
+
+          # Only a draft may be written to, whatever started this run. Checked
+          # after the block above, not inside it, so that no way of ending up with
+          # an existing release skips it.
+          is_draft=$(gh release view "$release_tag" --json isDraft --jq '.isDraft')
+          if [ "$is_draft" != "true" ]; then
+            echo "::error::release $release_tag is already published; refusing to replace its assets (tag a new version instead)"
+            exit 1
           fi
 
           asset="release-assets/${{ matrix.asset }}"
@@ -345,16 +344,13 @@ jobs:
             release_tag="v${declared}"
           fi
 
-          # Same manual-run rule as the matrix upload: a branch run exists to
-          # test the build and may only touch a draft. The matrix jobs already
-          # refuse a published release; re-check here so a draft published
-          # between the jobs cannot be modified by a manual run.
-          if [ "${GITHUB_EVENT_NAME}" != "push" ]; then
-            is_draft=$(gh release view "$release_tag" --json isDraft --jq '.isDraft')
-            if [ "$is_draft" != "true" ]; then
-              echo "::error::refusing to attach checksums to the published release $release_tag from a manual run"
-              exit 1
-            fi
+          # Same rule as the matrix upload: only a draft may be written to.
+          # Re-checked here so that rerunning just this job, or a draft published
+          # between the jobs, cannot change a public release.
+          is_draft=$(gh release view "$release_tag" --json isDraft --jq '.isDraft')
+          if [ "$is_draft" != "true" ]; then
+            echo "::error::release $release_tag is already published; refusing to replace its SHA256SUMS"
+            exit 1
           fi
 
           rm -rf release-assets
@@ -417,8 +413,8 @@ jobs:
   # single place that makes a tag release public, and `needs: [release,
   # checksums]` means it runs only after all three platform jobs succeeded and
   # uploaded their assets *and* the manifest was attached. If the release is
-  # already published (a tag rerun) it is a no-op; it never unpublishes or
-  # recreates a release.
+  # already published (this job alone was rerun) it is a no-op; it never
+  # unpublishes or recreates a release.
   publish:
     name: publish the release
     needs: [release, checksums]
