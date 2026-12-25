@@ -76,8 +76,9 @@
 #     boundary.
 #   - Windows: the `windows-*` generation is split by different transitive pins;
 #     `windows-sys` appears for 0.52 (`winit`), 0.60 (`rfd`) and 0.61 (`arboard`,
-#     `dirs-sys`, `mio`) consumers. `windows-link` splits the same way: `tokio`
-#     1.55 links through 0.101 directly, while `windows-sys` 0.61, the
+#     `dirs-sys`, `mio`) consumers, plus 0.101 directly in the desktop's error
+#     dialog. `windows-link` splits the same way: `tokio` 1.55 and the desktop's
+#     0.101 `windows-sys` link through 0.101, while `windows-sys` 0.61, the
 #     `windows-core` family and `parking_lot_core` still pin 0.2.
 #   - macOS: the objc2 / core-foundation families split across generations
 #     (`winit` 0.30 pins the 0.5 / 0.9 generation; `arboard`, `cpal` and the
@@ -114,6 +115,7 @@ syn v2.0.119
 syn v3.0.5
 windows-link v0.101.0
 windows-link v0.2.1
+windows-sys v0.101.0
 windows-sys v0.52.0
 windows-sys v0.60.2
 windows-sys v0.61.2
