@@ -225,6 +225,23 @@ pub fn spawn(
     tx
 }
 
+/// [`spawn`] without a sound device: commands are accepted and dropped, and no
+/// event is ever sent. For tests that set the player's state themselves, which a
+/// device (or the report that there is none) would change under them.
+#[cfg(test)]
+pub(crate) fn spawn_silent(
+    events: UnboundedSender<AudioEvent>,
+    _crossfade_epoch: Arc<AtomicU64>,
+) -> Sender<AudioCmd> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        // Held so that the event loop keeps running, as with a real thread.
+        let _events = events;
+        while rx.recv().is_ok() {}
+    });
+    tx
+}
+
 fn run(
     rx: Receiver<AudioCmd>,
     events: UnboundedSender<AudioEvent>,

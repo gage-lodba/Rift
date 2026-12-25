@@ -108,6 +108,9 @@ pub struct BackendConfig {
     /// everything else works. Ignored on Linux/macOS (MPRIS / `MPNowPlayingInfo`
     /// need no window).
     pub media_hwnd: Option<isize>,
+    /// Open no sound device; see [`audio::spawn_silent`].
+    #[cfg(test)]
+    silent_audio: bool,
 }
 
 impl BackendConfig {
@@ -460,7 +463,15 @@ impl RiftBackend {
         // after a superseding command or an acknowledgement timeout. Created
         // before the thread and stored in `PlayerShared` below.
         let crossfade_epoch = Arc::new(AtomicU64::new(0));
-        let audio_tx = audio::spawn(audio_events_tx, Arc::clone(&crossfade_epoch));
+        #[cfg(test)]
+        let spawn_audio = if config.silent_audio {
+            audio::spawn_silent
+        } else {
+            audio::spawn
+        };
+        #[cfg(not(test))]
+        let spawn_audio = audio::spawn;
+        let audio_tx = spawn_audio(audio_events_tx, Arc::clone(&crossfade_epoch));
         debug!("startup: audio thread spawn +{:.1} ms", elapsed_ms());
         // Apply the persisted volume to the fresh audio thread.
         let _ = audio_tx.send(AudioCmd::Volume(volume));
@@ -1314,9 +1325,14 @@ mod tests {
         let _backend_guard = BACKEND_TEST_LOCK.lock_safe();
 
         let dir = crate::util::testing::TempDir::new("backend-crossfade-window");
+        // A machine without a sound device (every CI runner) reports that some
+        // time after the start, which stops the player and drops the prefetch.
+        let config = BackendConfig {
+            silent_audio: true,
+            ..BackendConfig::new().with_data_dir(dir.path().to_path_buf())
+        };
         let (backend, _events) =
-            RiftBackend::new(BackendConfig::new().with_data_dir(dir.path().to_path_buf()))
-                .expect("the backend must start without a window or a network");
+            RiftBackend::new(config).expect("the backend must start without a window or a network");
         let inner = &backend.handle.inner;
         // An offline copy keeps the fetch off the network. It is not real audio:
         // the hand-over is what is under test, not the decode that follows.
